@@ -1,0 +1,140 @@
+name: Build Debug APK and Publish Release
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify active Java version
+        run: java -version
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Create temporary debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Debug APK
+        id: build_apk
+        run: gradle :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with APK
+        id: publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="apk-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
+          TITLE="Toon AI Video Studio Debug APK (Run #${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT})"
+          ASSET_NAME="toon-ai-video-studio-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}-debug.apk"
+          ASSET_PATH="${RUNNER_TEMP}/${ASSET_NAME}"
+
+          cp app/build/outputs/apk/debug/app-debug.apk "${ASSET_PATH}"
+
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "release_title=${TITLE}" >> "${GITHUB_OUTPUT}"
+          echo "asset_name=${ASSET_NAME}" >> "${GITHUB_OUTPUT}"
+
+          gh release create "${TAG}" "${ASSET_PATH}" \
+            --target "${GITHUB_SHA}" \
+            --title "${TITLE}" \
+            --notes "Automated debug APK build for commit ${GITHUB_SHA}." \
+            --latest
+
+      - name: Report APK download result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_OUTCOME: ${{ steps.build_apk.outcome }}
+          RELEASE_OUTCOME: ${{ steps.publish_release.outcome }}
+          RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
+        run: |
+          if [ "${BUILD_OUTCOME}" != "success" ]; then
+            echo "::error::APK build did not succeed."
+            {
+              echo "## Debug APK Build Summary"
+              echo ""
+              echo "- **Build Status:** Failed"
+              echo "- **Release Status:** Skipped"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+          if [ "${RELEASE_OUTCOME}" = "success" ] && gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            RELEASE_URL="$(gh release view "${RELEASE_TAG}" --json url --jq '.url')"
+            CONFIRMED_TAG="$(gh release view "${RELEASE_TAG}" --json tagName --jq '.tagName')"
+            CONFIRMED_TITLE="$(gh release view "${RELEASE_TAG}" --json name --jq '.name')"
+            CONFIRMED_ASSET="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[0].name')"
+
+            echo "Release confirmed via gh release view."
+            echo "Release Tag: ${CONFIRMED_TAG}"
+            echo "Release Title: ${CONFIRMED_TITLE}"
+            echo "Release URL: ${RELEASE_URL}"
+            echo "APK Asset Filename: ${CONFIRMED_ASSET}"
+
+            {
+              echo "## Debug APK Build & Release Summary"
+              echo ""
+              echo "- **Build Status:** Succeeded"
+              echo "- **Release Status:** Published and verified"
+              echo "- **Release Tag:** \`${CONFIRMED_TAG}\`"
+              echo "- **Release Title:** ${CONFIRMED_TITLE}"
+              echo "- **Release Page URL:** ${RELEASE_URL}"
+              echo "- **APK Asset Filename:** \`${CONFIRMED_ASSET}\`"
+              echo ""
+              echo "The APK can be downloaded directly from the **Assets** section on the GitHub Release page."
+              echo "The normal GitHub Actions artifact named \`app-debug-apk\` is also available as a backup."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          echo "::warning::GitHub Release publishing failed or could not be verified. The APK build succeeded and the Actions artifact named app-debug-apk remains available."
+          echo "APK build succeeded."
+          echo "Actions artifact available: app-debug-apk"
+
+          {
+            echo "## Debug APK Build & Release Summary"
+            echo ""
+            echo "> **Warning:** GitHub Release publishing failed. The APK build succeeded, and the Actions artifact remains available."
+            echo ""
+            echo "- **Build Status:** Succeeded (\`app/build/outputs/apk/debug/app-debug.apk\`)"
+            echo "- **Release Status:** Failed"
+            echo "- **Backup Download:** Download the Actions artifact named \`app-debug-apk\` from this workflow run."
+          } >> "${GITHUB_STEP_SUMMARY}"

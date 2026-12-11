@@ -1,0 +1,6 @@
+{
+  "name": "Toon AI Studio",
+  "description": "Free futuristic AI creative video studio for text-to-video, image-to-video, story-to-video, prompt engineering, and multilingual voiceovers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

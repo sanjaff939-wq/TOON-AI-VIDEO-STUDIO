@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Toon AI Studio</string>
+    <string name="brand_title">TOON AI VIDEO STUDIO</string>
+    <string name="brand_tagline">Free Futuristic AI Creative Studio</string>
+    <string name="firebase_notice_banner">Firebase is not enabled. AI prompt &amp; story tools are showing clearly labeled sample responses. Enable Firebase AI Logic in Studio settings to connect live Gemini models.</string>
+    <string name="model_not_configured">Model not configured. Please configure the API.</string>
+    <string name="free_limit_reached">Free generation limit reached. Please try again later.</string>
+    <string name="offline_mode_banner">Offline Mode: Saved creations, drafts, and downloaded assets remain available.</string>
+</resources>
