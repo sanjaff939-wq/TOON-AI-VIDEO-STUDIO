@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Environment
 import android.widget.MediaController
 import android.widget.VideoView
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,24 +21,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.MovieCreation
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,18 +49,17 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.preferences.StudioPrefsSnapshot
 import com.example.model.AspectRatioOption
 import com.example.model.CompleteVideoProject
+import com.example.model.DirectGenerationPhase
 import com.example.model.DurationOption
 import com.example.model.JobStatus
 import com.example.model.ModelAvailability
 import com.example.model.MusicCategory
-import com.example.model.PipelineStageStatus
 import com.example.model.StoryLanguage
 import com.example.model.VideoModelSpec
 import com.example.model.VideoStyle
 import com.example.model.VoiceStylePreset
 import com.example.production.VideoSettingsValidator
 import com.example.tts.VoiceGender
-import com.example.ui.components.FirebaseAiNoticeBanner
 import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.StatusPill
 import com.example.ui.components.StudioBackground
@@ -78,7 +68,6 @@ import com.example.ui.components.StudioPrimaryButton
 import com.example.ui.components.StudioSecondaryButton
 import com.example.ui.components.StudioTopBar
 import com.example.ui.theme.StudioCyanBright
-import com.example.ui.theme.StudioError
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioTextSecondary
 import com.example.ui.theme.StudioWarning
@@ -90,13 +79,12 @@ fun CompleteVideoMakerScreen(
     selectedModel: VideoModelSpec,
     prefs: StudioPrefsSnapshot,
     availabilityFor: (String) -> ModelAvailability,
+    isAdmin: Boolean,
     initialPrompt: String = "",
     completeProject: CompleteVideoProject?,
     isRunningPipeline: Boolean,
     isOnline: Boolean,
-    isFirebaseAiConnected: Boolean,
     studioError: String?,
-    studioNotice: String?,
     onSelectModel: (String) -> Unit,
     onPromptChange: (String) -> Unit = {},
     onSavePreferences: (
@@ -123,10 +111,7 @@ fun CompleteVideoMakerScreen(
         music: MusicCategory,
         model: VideoModelSpec,
     ) -> Unit,
-    onPollSceneJobs: () -> Unit,
-    onPollFinalExport: () -> Unit,
-    onOpenTimelineEditor: () -> Unit,
-    onOpenModelRegistry: () -> Unit,
+    onOpenAdminDashboard: () -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -144,11 +129,8 @@ fun CompleteVideoMakerScreen(
     }
 
     var prompt by rememberSaveable { mutableStateOf(initialPrompt) }
-    var showedSampleEnhance by rememberSaveable { mutableStateOf(false) }
-    var showAudioAndStyleExtras by rememberSaveable { mutableStateOf(false) }
     var downloadFeedback by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Initialize from remembered preferences with required defaults (English, 16:9, 30s)
     var selectedLanguage by rememberSaveable {
         mutableStateOf(
             StoryLanguage.entries.firstOrNull { it.name == prefs.preferredLanguage }
@@ -193,14 +175,12 @@ fun CompleteVideoMakerScreen(
     }
     var lipSyncEnabled by rememberSaveable { mutableStateOf(prefs.preferredLipSync) }
 
-    // Keep prompt synced when arriving from Prompt Generator
     LaunchedEffect(initialPrompt) {
         if (initialPrompt.isNotBlank() && prompt.isBlank()) {
             prompt = initialPrompt
         }
     }
 
-    // Hydrate remembered user settings once DataStore finishes initial load
     LaunchedEffect(prefs.isLoaded) {
         if (prefs.isLoaded) {
             selectedLanguage = StoryLanguage.entries.firstOrNull { it.name == prefs.preferredLanguage }
@@ -223,7 +203,6 @@ fun CompleteVideoMakerScreen(
         }
     }
 
-    // Automatically validate aspect ratio & duration whenever the active model changes
     val supportedAspectRatios = remember(effectiveModel) {
         VideoSettingsValidator.supportedAspectRatios(effectiveModel)
     }
@@ -255,7 +234,7 @@ fun CompleteVideoMakerScreen(
             containerColor = Color.Transparent,
             topBar = {
                 StudioTopBar(
-                    title = "AI Video Studio",
+                    title = "Create Video",
                     onBack = onBack,
                 )
             },
@@ -270,23 +249,15 @@ fun CompleteVideoMakerScreen(
             ) {
                 item { OfflineStatusBanner(isOnline = isOnline) }
 
-                if (!isFirebaseAiConnected && (showedSampleEnhance || completeProject != null)) {
-                    item { FirebaseAiNoticeBanner() }
-                }
-
                 if (!studioError.isNullOrBlank()) {
                     item { ErrorBannerCard(studioError) }
-                }
-
-                if (!studioNotice.isNullOrBlank()) {
-                    item { NoticeBannerCard(studioNotice) }
                 }
 
                 if (!downloadFeedback.isNullOrBlank()) {
                     item { NoticeBannerCard(downloadFeedback!!) }
                 }
 
-                // 1. Main Video Prompt Card (ONLY Describe Your Video + AI Enhance Prompt)
+                // 1. Video Prompt Input + AI Enhance Prompt
                 item {
                     StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
                         OutlinedTextField(
@@ -314,7 +285,6 @@ fun CompleteVideoMakerScreen(
                                 onEnhancePrompt(prompt, selectedStyle) { enhanced ->
                                     prompt = enhanced
                                     onPromptChange(enhanced)
-                                    showedSampleEnhance = true
                                 }
                             },
                             icon = Icons.Filled.AutoAwesome,
@@ -324,25 +294,10 @@ fun CompleteVideoMakerScreen(
                     }
                 }
 
-                // 2. Visible & Editable Video Generation Settings Card
+                // 2. Visible & Editable Video Settings + GENERATE VIDEO button
                 item {
                     StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
-                        Text("Video Settings", style = MaterialTheme.typography.titleLarge)
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        // AI Video Model Selector (only connected & available models)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("AI Video Model", style = MaterialTheme.typography.titleMedium)
-                            if (effectiveModel != null) {
-                                StatusPill(label = "Connected", color = StudioSuccess)
-                            } else {
-                                StatusPill(label = "Setup Required", color = StudioWarning)
-                            }
-                        }
+                        Text("AI Model", style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.height(6.dp))
                         if (availableVideoModels.isNotEmpty()) {
                             FlowRow(
@@ -371,29 +326,31 @@ fun CompleteVideoMakerScreen(
                                                 null,
                                             )
                                         },
-                                        label = { Text("${model.providerName} • ${model.modelName}") },
+                                        label = { Text(model.modelName) },
                                         modifier = Modifier.testTag("model_chip_${model.modelId}"),
                                     )
                                 }
                             }
                         } else {
                             Text(
-                                text = "No connected AI video models are configured yet. Veo 2 Studio and other providers appear here once their HTTPS endpoints are configured.",
+                                text = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = StudioWarning,
                             )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            StudioSecondaryButton(
-                                text = "View Model Configuration",
-                                onClick = onOpenModelRegistry,
-                                modifier = Modifier.fillMaxWidth(),
-                                testTag = "open_model_registry_button",
-                            )
+                            if (isAdmin) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                StudioSecondaryButton(
+                                    text = "Configure in Admin Settings",
+                                    onClick = onOpenAdminDashboard,
+                                    icon = Icons.Filled.AdminPanelSettings,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "admin_configure_providers_button",
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // Language Selector
                         Text("Language", style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.height(6.dp))
                         FlowRow(
@@ -416,7 +373,6 @@ fun CompleteVideoMakerScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // Aspect Ratio Selector (only supported by active model)
                         Text("Aspect Ratio", style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.height(6.dp))
                         FlowRow(
@@ -439,8 +395,7 @@ fun CompleteVideoMakerScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // Video Duration Selector (only supported by active model)
-                        Text("Video Duration", style = MaterialTheme.typography.titleMedium)
+                        Text("Duration", style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.height(6.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -459,133 +414,12 @@ fun CompleteVideoMakerScreen(
                                 )
                             }
                         }
-                        val clipPlan = remember(selectedDuration, effectiveModel) {
-                            VideoSettingsValidator.planConsecutiveClips(selectedDuration.seconds, effectiveModel)
-                        }
-                        if (clipPlan.size > 1) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Auto-generates ${clipPlan.size} consecutive clips (${clipPlan.joinToString("+") { "${it.seconds}s" }}) and combines them via FFmpeg with continuous audio, character lock & synced captions.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = StudioCyanBright,
-                            )
-                        }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
 
-                        // Voice, Music & Visual Style inline expandable section
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Style, Voice & Music (${selectedStyle.label} • ${selectedMusic.label})",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = StudioTextSecondary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = { showAudioAndStyleExtras = !showAudioAndStyleExtras },
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("toggle_style_voice_music_button"),
-                            ) {
-                                Text(if (showAudioAndStyleExtras) "Hide" else "Customize", color = StudioCyanBright)
-                                Icon(
-                                    imageVector = if (showAudioAndStyleExtras) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                    contentDescription = if (showAudioAndStyleExtras) "Hide style and audio settings" else "Customize style and audio settings",
-                                    tint = StudioCyanBright,
-                                )
-                            }
-                        }
-
-                        AnimatedVisibility(visible = showAudioAndStyleExtras) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Visual Style", style = MaterialTheme.typography.titleMedium)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    VideoStyle.entries.forEach { style ->
-                                        FilterChip(
-                                            selected = style == selectedStyle,
-                                            onClick = {
-                                                selectedStyle = style
-                                                onSavePreferences(null, null, null, null, style, null, null, null, null)
-                                            },
-                                            label = { Text(style.label) },
-                                        )
-                                    }
-                                }
-
-                                Text("Voice Selection", style = MaterialTheme.typography.titleMedium)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    VoiceGender.entries.forEach { gender ->
-                                        FilterChip(
-                                            selected = gender == selectedGender,
-                                            onClick = {
-                                                selectedGender = gender
-                                                onSavePreferences(null, null, null, null, null, gender, null, null, null)
-                                            },
-                                            label = { Text("${gender.label} Voice") },
-                                        )
-                                    }
-                                    VoiceStylePreset.entries.forEach { preset ->
-                                        FilterChip(
-                                            selected = preset == selectedVoicePreset,
-                                            onClick = {
-                                                selectedVoicePreset = preset
-                                                onSavePreferences(null, null, null, null, null, null, preset, null, null)
-                                            },
-                                            label = { Text(preset.label) },
-                                        )
-                                    }
-                                }
-
-                                Text("Background Music", style = MaterialTheme.typography.titleMedium)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    MusicCategory.entries.forEach { cat ->
-                                        FilterChip(
-                                            selected = cat == selectedMusic,
-                                            onClick = {
-                                                selectedMusic = cat
-                                                onSavePreferences(null, null, null, null, null, null, null, cat, null)
-                                            },
-                                            label = { Text(cat.label) },
-                                        )
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text("Lip-Sync Alignment (when supported)", style = MaterialTheme.typography.bodyLarge)
-                                    Switch(
-                                        checked = lipSyncEnabled,
-                                        onCheckedChange = {
-                                            lipSyncEnabled = it
-                                            onSavePreferences(null, null, null, null, null, null, null, null, it)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // 3. Prominent Generate Complete Video Button
                         val targetModel = effectiveModel ?: selectedModel
                         StudioPrimaryButton(
-                            text = if (isRunningPipeline) "GENERATING COMPLETE VIDEO..." else "GENERATE COMPLETE VIDEO",
+                            text = if (isRunningPipeline) "GENERATING VIDEO..." else "GENERATE VIDEO",
                             enabled = !isRunningPipeline,
                             onClick = {
                                 downloadFeedback = null
@@ -622,131 +456,137 @@ fun CompleteVideoMakerScreen(
                     }
                 }
 
-                if (isRunningPipeline) {
-                    item {
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = StudioCyanBright,
-                        )
-                    }
-                }
-
-                // Live Automatic Pipeline Progress & Result Preview
+                // 3. Simple 3-State User Experience (NO technical pipeline or config messages for normal users)
                 if (completeProject != null) {
-                    item {
-                        StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("Automatic Production Pipeline", style = MaterialTheme.typography.titleLarge)
-                                IconButton(
-                                    onClick = onPollSceneJobs,
-                                    modifier = Modifier.minimumInteractiveComponentSize(),
-                                ) {
-                                    Icon(Icons.Filled.Refresh, contentDescription = "Refresh status", tint = StudioCyanBright)
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
-                            completeProject.stages.forEach { stage ->
-                                val color = when (stage.status) {
-                                    PipelineStageStatus.COMPLETED -> StudioSuccess
-                                    PipelineStageStatus.RUNNING -> StudioCyanBright
-                                    PipelineStageStatus.NEEDS_CONFIG -> StudioWarning
-                                    PipelineStageStatus.FAILED -> StudioError
-                                    PipelineStageStatus.PENDING -> StudioTextSecondary
-                                }
-                                Column(modifier = Modifier.padding(vertical = 5.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(stage.stageName, style = MaterialTheme.typography.titleMedium)
-                                        StatusPill(label = stage.status.label, color = color)
-                                    }
+                    when (completeProject.directPhase) {
+                        DirectGenerationPhase.GENERATING_VIDEO -> {
+                            item {
+                                StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
                                     Text(
-                                        text = stage.detail,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = StudioTextSecondary,
+                                        text = "Generating Video...",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = StudioCyanBright,
+                                        modifier = Modifier.testTag("phase_generating_video"),
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = StudioCyanBright,
                                     )
                                 }
                             }
-
-                            Spacer(modifier = Modifier.height(10.dp))
-                            StudioSecondaryButton(
-                                text = "Open Timeline Editor & Audio Mixer",
-                                onClick = onOpenTimelineEditor,
-                                icon = Icons.Filled.Tune,
-                                modifier = Modifier.fillMaxWidth(),
-                                testTag = "open_timeline_editor_button",
-                            )
                         }
-                    }
 
-                    // Video Preview & MP4 Download (ONLY shown when FFmpeg rendering is COMPLETED with a real MP4 URL)
-                    val readyUrl = completeProject.finalVideoUrl
-                    if (!readyUrl.isNullOrBlank() && completeProject.finalRenderStatus == JobStatus.COMPLETED) {
-                        item {
-                            StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
-                                Text("Final Video Preview", style = MaterialTheme.typography.titleLarge)
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(220.dp)
-                                        .clip(RoundedCornerShape(16.dp)),
-                                ) {
-                                    AndroidView(
-                                        factory = { ctx ->
-                                            VideoView(ctx).apply {
-                                                setMediaController(MediaController(ctx).apply { setAnchorView(this@apply) })
-                                                setVideoURI(Uri.parse(readyUrl))
-                                                start()
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxSize(),
+                        DirectGenerationPhase.PROCESSING_AUDIO_CAPTIONS -> {
+                            item {
+                                StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = "Processing Audio & Captions...",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = StudioCyanBright,
+                                        modifier = Modifier.testTag("phase_processing_audio_captions"),
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = StudioCyanBright,
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(12.dp))
-                                StudioPrimaryButton(
-                                    text = "Download MP4",
-                                    onClick = {
-                                        runCatching {
-                                            val req = DownloadManager.Request(Uri.parse(readyUrl))
-                                                .setTitle("ToonAIStudio_${completeProject.projectId}.mp4")
-                                                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                                                .setDestinationInExternalPublicDir(
-                                                    Environment.DIRECTORY_DOWNLOADS,
-                                                    "ToonAIStudio/${completeProject.projectId}.mp4",
-                                                )
-                                            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                                            dm.enqueue(req)
-                                            downloadFeedback = "MP4 download started in Android Downloads."
-                                        }.onFailure {
-                                            downloadFeedback = it.message ?: "Download failed."
+                            }
+                        }
+
+                        DirectGenerationPhase.VIDEO_READY -> {
+                            val readyUrl = completeProject.finalVideoUrl
+                            if (!readyUrl.isNullOrBlank() && completeProject.finalRenderStatus == JobStatus.COMPLETED) {
+                                item {
+                                    StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "Video Ready!",
+                                                style = MaterialTheme.typography.titleLarge,
+                                                modifier = Modifier.testTag("phase_video_ready"),
+                                            )
+                                            StatusPill(label = "Video Ready!", color = StudioSuccess)
                                         }
-                                    },
-                                    icon = Icons.Filled.Download,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    testTag = "complete_download_mp4_button",
-                                )
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(220.dp)
+                                                .clip(RoundedCornerShape(16.dp)),
+                                        ) {
+                                            AndroidView(
+                                                factory = { ctx ->
+                                                    VideoView(ctx).apply {
+                                                        setMediaController(MediaController(ctx).apply { setAnchorView(this@apply) })
+                                                        setVideoURI(Uri.parse(readyUrl))
+                                                        start()
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                        StudioPrimaryButton(
+                                            text = "Download Video",
+                                            onClick = {
+                                                runCatching {
+                                                    val req = DownloadManager.Request(Uri.parse(readyUrl))
+                                                        .setTitle("ToonAIStudio_${completeProject.projectId}.mp4")
+                                                        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                                        .setDestinationInExternalPublicDir(
+                                                            Environment.DIRECTORY_DOWNLOADS,
+                                                            "ToonAIStudio/${completeProject.projectId}.mp4",
+                                                        )
+                                                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                                                    dm.enqueue(req)
+                                                    downloadFeedback = "Video download started."
+                                                }.onFailure {
+                                                    downloadFeedback = "Unable to start download."
+                                                }
+                                            },
+                                            icon = Icons.Filled.Download,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            testTag = "complete_download_mp4_button",
+                                        )
+                                    }
+                                }
                             }
                         }
-                    } else if (!completeProject.finalRenderJobId.isNullOrBlank()) {
-                        item {
-                            StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
-                                Text("Rendering Final MP4 (${completeProject.finalRenderStatus.label})", style = MaterialTheme.typography.titleMedium)
-                                Spacer(modifier = Modifier.height(8.dp))
-                                StudioSecondaryButton(
-                                    text = "Check MP4 Render Status",
-                                    onClick = onPollFinalExport,
-                                    icon = Icons.Filled.Refresh,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+
+                        DirectGenerationPhase.UNAVAILABLE -> {
+                            item {
+                                StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = StudioTextSecondary,
+                                        modifier = Modifier.testTag("phase_unavailable_message"),
+                                    )
+                                    if (isAdmin && !completeProject.adminDiagnosticMessage.isNullOrBlank()) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = "Admin Diagnostics: ${completeProject.adminDiagnosticMessage}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = StudioWarning,
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        StudioSecondaryButton(
+                                            text = "Open Admin Diagnostics",
+                                            onClick = onOpenAdminDashboard,
+                                            icon = Icons.Filled.AdminPanelSettings,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
                             }
                         }
+
+                        DirectGenerationPhase.IDLE -> Unit
                     }
                 }
             }

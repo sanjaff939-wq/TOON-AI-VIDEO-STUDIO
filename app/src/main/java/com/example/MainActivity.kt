@@ -162,13 +162,12 @@ fun ToonAiStudioApp(
                 selectedModel = selectedModel,
                 prefs = prefs,
                 availabilityFor = { id -> viewModel.availabilityFor(id, modelConfigs) },
+                isAdmin = user?.role == "ADMIN",
                 initialPrompt = draftPrompt,
                 completeProject = completeProject,
                 isRunningPipeline = isRunningCompletePipeline,
                 isOnline = isOnline,
-                isFirebaseAiConnected = viewModel.isFirebaseAiConnected,
                 studioError = studioError,
-                studioNotice = studioNotice,
                 onSelectModel = { viewModel.selectModel(it) },
                 onPromptChange = { viewModel.updateDraftTextToVideoPrompt(it) },
                 onSavePreferences = { modelId, lang, ratio, dur, style, gender, preset, music, lipSync ->
@@ -199,10 +198,7 @@ fun ToonAiStudioApp(
                         model = model,
                     )
                 },
-                onPollSceneJobs = { viewModel.pollCompleteSceneJobs() },
-                onPollFinalExport = { viewModel.pollFinalCompleteExport() },
-                onOpenTimelineEditor = { navController.navigate(StudioRoutes.TIMELINE_EDITOR) },
-                onOpenModelRegistry = { navController.navigate(StudioRoutes.MODEL_SELECTION) },
+                onOpenAdminDashboard = { navController.navigate(StudioRoutes.ADMIN_DASHBOARD) },
                 onBack = { navController.popBackStack() },
             )
         }
@@ -379,6 +375,7 @@ fun ToonAiStudioApp(
                 modelConfigs = modelConfigs,
                 allJobs = allJobs,
                 providerErrors = providerErrors,
+                latestCompleteProject = completeProject,
                 studioError = studioError,
                 studioNotice = studioNotice,
                 onSaveModelConfig = { id, enabled, url ->
@@ -390,6 +387,7 @@ fun ToonAiStudioApp(
                 onUpdateDailyLimit = { viewModel.adminUpdateDailyLimit(it) },
                 onResetQuota = { viewModel.adminResetQuota() },
                 onClearErrors = { viewModel.adminClearErrors() },
+                onOpenTimelineEditor = { navController.navigate(StudioRoutes.TIMELINE_EDITOR) },
                 onBack = { navController.popBackStack() },
             )
         }
@@ -400,13 +398,12 @@ fun ToonAiStudioApp(
                 selectedModel = selectedModel,
                 prefs = prefs,
                 availabilityFor = { id -> viewModel.availabilityFor(id, modelConfigs) },
+                isAdmin = user?.role == "ADMIN",
                 initialPrompt = draftPrompt,
                 completeProject = completeProject,
                 isRunningPipeline = isRunningCompletePipeline,
                 isOnline = isOnline,
-                isFirebaseAiConnected = viewModel.isFirebaseAiConnected,
                 studioError = studioError,
-                studioNotice = studioNotice,
                 onSelectModel = { viewModel.selectModel(it) },
                 onPromptChange = { viewModel.updateDraftTextToVideoPrompt(it) },
                 onSavePreferences = { modelId, lang, ratio, dur, style, gender, preset, music, lipSync ->
@@ -437,10 +434,7 @@ fun ToonAiStudioApp(
                         model = model,
                     )
                 },
-                onPollSceneJobs = { viewModel.pollCompleteSceneJobs() },
-                onPollFinalExport = { viewModel.pollFinalCompleteExport() },
-                onOpenTimelineEditor = { navController.navigate(StudioRoutes.TIMELINE_EDITOR) },
-                onOpenModelRegistry = { navController.navigate(StudioRoutes.MODEL_SELECTION) },
+                onOpenAdminDashboard = { navController.navigate(StudioRoutes.ADMIN_DASHBOARD) },
                 onBack = { navController.popBackStack() },
             )
         }

@@ -303,7 +303,7 @@ fun DashboardScreen(
                                     style = MaterialTheme.typography.titleLarge,
                                 )
                                 Text(
-                                    text = "One prompt → Video, Dialogue, Music, SFX, Captions & Timeline Editor",
+                                    text = "One prompt → Automatic Video, Voice, Music, Captions & MP4",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = StudioTextSecondary,
                                 )

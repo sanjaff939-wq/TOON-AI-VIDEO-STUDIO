@@ -22,6 +22,7 @@ import com.example.model.AudioMixerSettings
 import com.example.model.CaptionStyleConfig
 import com.example.model.CompleteVideoProject
 import com.example.model.DetailedVideoPrompt
+import com.example.model.DirectGenerationPhase
 import com.example.model.DurationOption
 import com.example.model.GenerationType
 import com.example.model.JobStatus
@@ -629,6 +630,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     onProgressUpdate = { updated -> _completeProject.value = updated },
                 )
                 _completeProject.value = result
+                val readyUrl = result.finalVideoUrl
+                val uid = prefs.value.currentUserId
+                if (result.directPhase == DirectGenerationPhase.VIDEO_READY && !readyUrl.isNullOrBlank() && !uid.isNullOrBlank()) {
+                    repository.saveCompletedDirectVideo(
+                        userId = uid,
+                        title = result.title,
+                        prompt = result.sourcePrompt,
+                        model = model,
+                        style = visualStyle,
+                        aspectRatio = aspectRatio,
+                        duration = duration,
+                        videoUrl = readyUrl,
+                    )
+                }
             } finally {
                 _isRunningCompletePipeline.value = false
             }

@@ -2,6 +2,7 @@ package com.example
 
 import com.example.ai.PlaceholderAiRepository
 import com.example.model.AspectRatioOption
+import com.example.model.DirectGenerationPhase
 import com.example.model.DurationOption
 import com.example.model.ModelAvailability
 import com.example.model.SfxCategory
@@ -34,7 +35,6 @@ class CompleteVideoPipelineUnitTest {
     fun validatorDefaultsToVeo2OnlyWhenAvailableAndClampsUnsupportedOptions() {
         val registry = VideoProviderRegistry()
 
-        // Case 1: Veo 2 Studio configured & available -> defaults to Veo 2 Studio
         val allAvailable = VideoSettingsValidator.availableVideoModels(registry.allModels) {
             ModelAvailability.AVAILABLE
         }
@@ -45,7 +45,6 @@ class CompleteVideoPipelineUnitTest {
         )
         assertEquals(VideoSettingsValidator.VEO_2_MODEL_ID, defaultWithVeo?.modelId)
 
-        // Case 2: Veo 2 Studio not configured, Kling configured -> defaults to Kling
         val withoutVeo = VideoSettingsValidator.availableVideoModels(registry.allModels) { id ->
             if (id == "kling-v1-6") ModelAvailability.AVAILABLE else ModelAvailability.NOT_CONFIGURED
         }
@@ -56,13 +55,11 @@ class CompleteVideoPipelineUnitTest {
         )
         assertEquals("kling-v1-6", fallbackModel?.modelId)
 
-        // Case 3: No models configured -> null
         val none = VideoSettingsValidator.availableVideoModels(registry.allModels) {
             ModelAvailability.NOT_CONFIGURED
         }
         assertNull(VideoSettingsValidator.resolveDefaultModel(none, "", ""))
 
-        // Case 4: Runway Gen-3 Alpha Turbo clamps unsupported 1:1 ratio and 60s duration
         val runway = registry.findModelSpec("gen3a_turbo")!!
         assertEquals(
             AspectRatioOption.LANDSCAPE_16_9,
@@ -90,6 +87,42 @@ class CompleteVideoPipelineUnitTest {
         val plan60 = VideoSettingsValidator.planConsecutiveClips(60, veo)
         assertEquals(60, plan60.sumOf { it.seconds })
         assertEquals(6, plan60.size)
+    }
+
+    @Test
+    fun backendReadinessSeparatesUserUnavailableMessageFromAdminDiagnostics() {
+        val unconfigured = VideoSettingsValidator.validateBackendReadiness(
+            videoEndpointUrl = "",
+            modelEnabled = true,
+            modelApiConfigured = false,
+            musicEndpointUrl = "https://music.example.com",
+            sfxEndpointUrl = "",
+            asrEndpointUrl = "https://asr.example.com",
+            renderEndpointUrl = "",
+        )
+        assertFalse(unconfigured.isReady)
+        assertEquals(
+            "Video generation is temporarily unavailable. Please contact the administrator.",
+            unconfigured.userMessage,
+        )
+        assertTrue("Video Generation API" in unconfigured.missingServices)
+        assertTrue("Sound Effects API" in unconfigured.missingServices)
+        assertTrue("FFmpeg Render Server" in unconfigured.missingServices)
+
+        val ready = VideoSettingsValidator.validateBackendReadiness(
+            videoEndpointUrl = "https://video.example.com",
+            modelEnabled = true,
+            modelApiConfigured = true,
+            musicEndpointUrl = "https://music.example.com",
+            sfxEndpointUrl = "https://sfx.example.com",
+            asrEndpointUrl = "https://asr.example.com",
+            renderEndpointUrl = "https://ffmpeg.example.com",
+        )
+        assertTrue(ready.isReady)
+        assertTrue(ready.missingServices.isEmpty())
+        assertEquals("Generating Video...", DirectGenerationPhase.GENERATING_VIDEO.label)
+        assertEquals("Processing Audio & Captions...", DirectGenerationPhase.PROCESSING_AUDIO_CAPTIONS.label)
+        assertEquals("Video Ready!", DirectGenerationPhase.VIDEO_READY.label)
     }
 
     @Test

@@ -55,7 +55,9 @@ import com.example.data.local.ModelConfigEntity
 import com.example.data.local.ProviderErrorEntity
 import com.example.data.local.UserEntity
 import com.example.data.preferences.StudioPrefsSnapshot
+import com.example.model.CompleteVideoProject
 import com.example.model.GenerationType
+import com.example.model.PipelineStageStatus
 import com.example.ui.components.FreeQuotaBadge
 import com.example.ui.components.StatusPill
 import com.example.ui.components.StudioBackground
@@ -424,6 +426,7 @@ fun AdminDashboardScreen(
     modelConfigs: List<ModelConfigEntity>,
     allJobs: List<GenerationJobEntity>,
     providerErrors: List<ProviderErrorEntity>,
+    latestCompleteProject: CompleteVideoProject?,
     studioError: String?,
     studioNotice: String?,
     onSaveModelConfig: (modelId: String, isEnabled: Boolean, endpointUrl: String) -> Unit,
@@ -431,6 +434,7 @@ fun AdminDashboardScreen(
     onUpdateDailyLimit: (Int) -> Unit,
     onResetQuota: () -> Unit,
     onClearErrors: () -> Unit,
+    onOpenTimelineEditor: () -> Unit,
     onBack: () -> Unit,
 ) {
     StudioBackground {
@@ -605,6 +609,66 @@ fun AdminDashboardScreen(
                                 onClick = { onSaveProductionEndpoints(musicUrl, sfxUrl, asrUrl, renderUrl) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                        }
+                    }
+
+                    // Admin-Only Pipeline & Production Diagnostics
+                    item {
+                        Text("Pipeline & Production Diagnostics", style = MaterialTheme.typography.titleLarge)
+                    }
+                    item {
+                        StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
+                            if (latestCompleteProject == null) {
+                                Text(
+                                    text = "No complete video production runs yet.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = StudioTextSecondary,
+                                )
+                            } else {
+                                Text(
+                                    text = "Phase: ${latestCompleteProject.directPhase.label}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                latestCompleteProject.adminDiagnosticMessage?.let { diag ->
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = diag,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = StudioWarning,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                latestCompleteProject.stages.forEach { stage ->
+                                    val color = when (stage.status) {
+                                        PipelineStageStatus.COMPLETED -> StudioSuccess
+                                        PipelineStageStatus.RUNNING -> StudioCyanBright
+                                        PipelineStageStatus.NEEDS_CONFIG -> StudioWarning
+                                        PipelineStageStatus.FAILED -> StudioError
+                                        PipelineStageStatus.PENDING -> StudioTextSecondary
+                                    }
+                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(stage.stageName, style = MaterialTheme.typography.labelLarge)
+                                            StatusPill(label = stage.status.label, color = color)
+                                        }
+                                        Text(
+                                            text = stage.detail,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = StudioTextSecondary,
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                StudioSecondaryButton(
+                                    text = "Open Timeline Editor & Audio Mixer",
+                                    onClick = onOpenTimelineEditor,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
 

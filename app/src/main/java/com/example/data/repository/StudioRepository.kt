@@ -489,6 +489,39 @@ class StudioRepository(
         }
     }
 
+    suspend fun saveCompletedDirectVideo(
+        userId: String,
+        title: String,
+        prompt: String,
+        model: VideoModelSpec,
+        style: VideoStyle,
+        aspectRatio: AspectRatioOption,
+        duration: DurationOption,
+        videoUrl: String,
+    ): String {
+        val id = UUID.randomUUID().toString()
+        dao.upsertCreation(
+            CreationEntity(
+                id = id,
+                userId = userId,
+                title = title.ifBlank { "AI Generated Video" },
+                prompt = prompt,
+                negativePrompt = "",
+                generationType = GenerationType.TEXT_TO_VIDEO.name,
+                modelId = model.modelId,
+                modelName = model.modelName,
+                style = style.label,
+                aspectRatio = aspectRatio.code,
+                durationSeconds = duration.seconds,
+                videoUrl = videoUrl,
+                status = JobStatus.COMPLETED.name,
+                isSavedToLibrary = true,
+                isDraft = false,
+            )
+        )
+        return id
+    }
+
     suspend fun deleteCreation(creationId: String) {
         dao.deleteCreationById(creationId)
     }

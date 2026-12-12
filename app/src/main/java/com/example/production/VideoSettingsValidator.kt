@@ -100,4 +100,56 @@ object VideoSettingsValidator {
         }
         return listOf(native.first())
     }
+
+    const val USER_UNAVAILABLE_MESSAGE =
+        "Video generation is temporarily unavailable. Please contact the administrator."
+
+    data class BackendReadinessReport(
+        val isReady: Boolean,
+        val missingServices: List<String>,
+        val userMessage: String?,
+        val adminDetails: String?,
+    )
+
+    fun validateBackendReadiness(
+        videoEndpointUrl: String?,
+        modelEnabled: Boolean,
+        modelApiConfigured: Boolean,
+        musicEndpointUrl: String?,
+        sfxEndpointUrl: String?,
+        asrEndpointUrl: String?,
+        renderEndpointUrl: String?,
+    ): BackendReadinessReport {
+        val missing = mutableListOf<String>()
+        if (!modelEnabled || !modelApiConfigured || videoEndpointUrl.isNullOrBlank() || !videoEndpointUrl.startsWith("https://")) {
+            missing += "Video Generation API"
+        }
+        if (musicEndpointUrl.isNullOrBlank() || !musicEndpointUrl.startsWith("https://")) {
+            missing += "Music API"
+        }
+        if (sfxEndpointUrl.isNullOrBlank() || !sfxEndpointUrl.startsWith("https://")) {
+            missing += "Sound Effects API"
+        }
+        if (asrEndpointUrl.isNullOrBlank() || !asrEndpointUrl.startsWith("https://")) {
+            missing += "Speech-to-Text (ASR) API"
+        }
+        if (renderEndpointUrl.isNullOrBlank() || !renderEndpointUrl.startsWith("https://")) {
+            missing += "FFmpeg Render Server"
+        }
+        return if (missing.isEmpty()) {
+            BackendReadinessReport(
+                isReady = true,
+                missingServices = emptyList(),
+                userMessage = null,
+                adminDetails = null,
+            )
+        } else {
+            BackendReadinessReport(
+                isReady = false,
+                missingServices = missing,
+                userMessage = USER_UNAVAILABLE_MESSAGE,
+                adminDetails = "Missing HTTPS backend configuration: ${missing.joinToString(", ")}.",
+            )
+        }
+    }
 }

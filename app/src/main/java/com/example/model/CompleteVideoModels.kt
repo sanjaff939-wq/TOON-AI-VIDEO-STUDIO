@@ -50,6 +50,14 @@ enum class PipelineStageStatus(val label: String) {
     FAILED("Failed"),
 }
 
+enum class DirectGenerationPhase(val label: String) {
+    IDLE("Ready"),
+    GENERATING_VIDEO("Generating Video..."),
+    PROCESSING_AUDIO_CAPTIONS("Processing Audio & Captions..."),
+    VIDEO_READY("Video Ready!"),
+    UNAVAILABLE("Temporarily Unavailable"),
+}
+
 data class AudioMixerSettings(
     val dialogueVolume: Float = 1.0f,
     val narrationVolume: Float = 0.9f,
@@ -127,4 +135,7 @@ data class CompleteVideoProject(
     val finalVideoUrl: String? = null,
     val finalRenderError: String? = null,
     val isSampleStoryPlan: Boolean = true,
+    val directPhase: DirectGenerationPhase = DirectGenerationPhase.IDLE,
+    val userStatusMessage: String? = null,
+    val adminDiagnosticMessage: String? = null,
 )
