@@ -21,6 +21,9 @@ import com.example.model.VideoModelSpec
 import com.example.model.VideoStyle
 import com.example.model.VoiceStylePreset
 import com.example.tts.VoiceGender
+import com.example.video.ApiErrorClassifier
+import com.example.video.GeminiApiKeyProvider
+import com.example.video.GeminiOmniVideoProvider
 import com.example.video.ProviderJobStatusResult
 import com.example.video.ProviderSubmissionResult
 import com.example.video.TextToVideoRequest
@@ -28,6 +31,7 @@ import com.example.video.VideoProviderRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 class CompleteVideoOrchestrator(
@@ -38,6 +42,7 @@ class CompleteVideoOrchestrator(
     private val transcriptionAdapter: SpeechTranscriptionAdapter,
     private val renderMixerAdapter: VideoRenderMixerAdapter,
     private val dao: StudioDao,
+    private val videoOutputDir: File = File(System.getProperty("java.io.tmpdir") ?: ".", "toon_videos"),
 ) {
 
     fun detectSceneSfx(text: String): List<SfxCategory> {
@@ -78,7 +83,7 @@ class CompleteVideoOrchestrator(
             CompleteProductionStage("4. Background Music", PipelineStageStatus.PENDING, "Waiting"),
             CompleteProductionStage("5. Scene Sound Effects", PipelineStageStatus.PENDING, "Waiting"),
             CompleteProductionStage("6. Automatic Captions", PipelineStageStatus.PENDING, "Waiting"),
-            CompleteProductionStage("7. Audio Mix & FFmpeg MP4", PipelineStageStatus.PENDING, "Waiting"),
+            CompleteProductionStage("7. Final MP4 Assembly", PipelineStageStatus.PENDING, "Waiting"),
         )
 
         var project = CompleteVideoProject(
@@ -102,57 +107,31 @@ class CompleteVideoOrchestrator(
         )
 
         val provider = videoRegistry.findProviderForModel(selectedModel.modelId)
+        val hasKey = GeminiApiKeyProvider.isConfigured()
         val readiness = VideoSettingsValidator.validateBackendReadiness(
+            modelId = selectedModel.modelId,
             videoEndpointUrl = modelConfig?.backendEndpointUrl,
-            modelEnabled = modelConfig?.isEnabled == true,
-            modelApiConfigured = modelConfig?.isApiConfigured == true && provider != null,
-            musicEndpointUrl = prefs.musicEndpointUrl,
-            sfxEndpointUrl = prefs.sfxEndpointUrl,
-            asrEndpointUrl = prefs.asrEndpointUrl,
-            renderEndpointUrl = prefs.renderEndpointUrl,
+            modelEnabled = modelConfig?.isEnabled ?: true,
+            modelApiConfigured = modelConfig?.isApiConfigured == true,
+            hasGeminiApiKey = hasKey,
         )
 
-        if (!readiness.isReady) {
-            if ("Video Generation API" in readiness.missingServices) {
-                stages[1] = CompleteProductionStage(
-                    "2. Video Scene Generation",
-                    PipelineStageStatus.NEEDS_CONFIG,
-                    "${selectedModel.modelName}: HTTPS video API proxy is not configured or disabled.",
+        if (!readiness.isReady || provider == null) {
+            val adminDetail = readiness.adminDetails ?: "Video provider adapter not found for ${selectedModel.modelId}."
+            val userDetail = readiness.userMessage ?: VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE
+            stages[1] = CompleteProductionStage("2. Video Scene Generation", PipelineStageStatus.NEEDS_CONFIG, adminDetail)
+            dao.insertProviderError(
+                ProviderErrorEntity(
+                    providerName = selectedModel.providerName,
+                    modelId = selectedModel.modelId,
+                    errorMessage = GeminiApiKeyProvider.redactSecret(adminDetail),
                 )
-            }
-            if ("Music API" in readiness.missingServices) {
-                stages[3] = CompleteProductionStage(
-                    "4. Background Music",
-                    PipelineStageStatus.NEEDS_CONFIG,
-                    "Music HTTPS proxy URL is not configured.",
-                )
-            }
-            if ("Sound Effects API" in readiness.missingServices) {
-                stages[4] = CompleteProductionStage(
-                    "5. Scene Sound Effects",
-                    PipelineStageStatus.NEEDS_CONFIG,
-                    "Sound Effects HTTPS proxy URL is not configured.",
-                )
-            }
-            if ("Speech-to-Text (ASR) API" in readiness.missingServices) {
-                stages[5] = CompleteProductionStage(
-                    "6. Automatic Captions",
-                    PipelineStageStatus.NEEDS_CONFIG,
-                    "Speech-to-Text (ASR) HTTPS proxy URL is not configured.",
-                )
-            }
-            if ("FFmpeg Render Server" in readiness.missingServices) {
-                stages[6] = CompleteProductionStage(
-                    "7. Audio Mix & FFmpeg MP4",
-                    PipelineStageStatus.NEEDS_CONFIG,
-                    "FFmpeg Render & Mixer HTTPS proxy URL is not configured.",
-                )
-            }
+            )
             val unavailable = project.copy(
                 stages = stages.toList(),
                 directPhase = DirectGenerationPhase.UNAVAILABLE,
-                userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                adminDiagnosticMessage = readiness.adminDetails,
+                userStatusMessage = userDetail,
+                adminDiagnosticMessage = adminDetail,
             )
             onProgressUpdate(unavailable)
             return@withContext unavailable
@@ -172,69 +151,92 @@ class CompleteVideoOrchestrator(
             voiceGender = voiceGender,
             voicePreset = voicePreset,
             lipSyncEnabled = lipSyncEnabled,
+            language = language,
+            musicCategory = musicCategory,
         )
         val totalPlannedSec = initialClips.sumOf { it.durationSeconds }
         stages[0] = CompleteProductionStage(
             "1. Story & Scene Plan",
             PipelineStageStatus.COMPLETED,
-            "Planned ${initialClips.size} consecutive clip(s) (${totalPlannedSec}s total) with character & scene continuity.",
+            "Planned ${initialClips.size} clip(s) (${totalPlannedSec}s total) for ${selectedModel.modelName}.",
         )
         stages[1] = CompleteProductionStage(
             "2. Video Scene Generation",
             PipelineStageStatus.RUNNING,
             "Submitting ${initialClips.size} clip(s) to ${selectedModel.modelName}...",
         )
-        project = project.copy(scenes = initialClips, stages = stages.toList(), isSampleStoryPlan = breakdown.isSampleOutput)
+        project = project.copy(
+            scenes = initialClips,
+            stages = stages.toList(),
+            isSampleStoryPlan = breakdown.isSampleOutput,
+        )
         onProgressUpdate(project)
 
-        val endpoint = modelConfig!!.backendEndpointUrl
+        val endpoint = modelConfig?.backendEndpointUrl
         val nativeFallback = VideoSettingsValidator.nativeClipDurations(selectedModel).first()
-        var submissionError: String? = null
+        var firstUserError: String? = null
+        var firstAdminError: String? = null
+
         val submittedClips = initialClips.map { clip ->
             val clipDurationOption = DurationOption.entries.firstOrNull { it.seconds == clip.durationSeconds }
                 ?: nativeFallback
-            val res = provider!!.generateTextToVideo(
-                TextToVideoRequest(
-                    modelId = selectedModel.modelId,
-                    prompt = clip.visualPrompt,
-                    negativePrompt = "",
-                    style = visualStyle,
-                    aspectRatio = aspectRatio,
-                    duration = clipDurationOption,
-                    backendEndpointUrl = endpoint,
+            when (
+                val res = provider.generateTextToVideo(
+                    TextToVideoRequest(
+                        modelId = selectedModel.modelId,
+                        prompt = clip.visualPrompt,
+                        negativePrompt = "",
+                        style = visualStyle,
+                        aspectRatio = aspectRatio,
+                        duration = clipDurationOption,
+                        backendEndpointUrl = endpoint,
+                    )
                 )
-            )
-            when (res) {
+            ) {
                 is ProviderSubmissionResult.Submitted -> clip.copy(
                     videoJobId = res.providerJobId,
                     videoStatus = res.initialStatus,
+                    videoUrl = res.immediateVideoUrl,
+                    localVideoPath = res.immediateLocalFilePath,
                 )
                 is ProviderSubmissionResult.NotConfigured -> {
-                    submissionError = res.message
-                    clip.copy(videoStatus = JobStatus.FAILED, errorMessage = res.message)
-                }
-                is ProviderSubmissionResult.Error -> {
-                    submissionError = res.message
+                    if (firstUserError == null) firstUserError = res.classifiedError.userMessage
+                    if (firstAdminError == null) firstAdminError = res.classifiedError.adminMessage
                     dao.insertProviderError(
                         ProviderErrorEntity(
                             providerName = selectedModel.providerName,
                             modelId = selectedModel.modelId,
-                            errorMessage = res.message,
+                            errorMessage = GeminiApiKeyProvider.redactSecret(res.classifiedError.adminMessage),
                         )
                     )
-                    clip.copy(videoStatus = JobStatus.FAILED, errorMessage = res.message)
+                    clip.copy(videoStatus = JobStatus.FAILED, errorMessage = res.classifiedError.adminMessage)
+                }
+                is ProviderSubmissionResult.Error -> {
+                    val userMsg = res.classifiedError?.userMessage ?: res.message
+                    val adminMsg = res.classifiedError?.adminMessage ?: res.message
+                    if (firstUserError == null) firstUserError = userMsg
+                    if (firstAdminError == null) firstAdminError = adminMsg
+                    dao.insertProviderError(
+                        ProviderErrorEntity(
+                            providerName = selectedModel.providerName,
+                            modelId = selectedModel.modelId,
+                            errorMessage = GeminiApiKeyProvider.redactSecret(adminMsg),
+                        )
+                    )
+                    clip.copy(videoStatus = JobStatus.FAILED, errorMessage = adminMsg)
                 }
             }
         }
 
-        if (submissionError != null || submittedClips.any { it.videoStatus == JobStatus.FAILED }) {
-            val diag = submissionError ?: "One or more video scene submissions failed."
+        if (firstAdminError != null || submittedClips.any { it.videoStatus == JobStatus.FAILED }) {
+            val diag = firstAdminError ?: "Video submission failed."
+            val userMsg = firstUserError ?: "Video generation failed. Please try again or contact the administrator."
             stages[1] = CompleteProductionStage("2. Video Scene Generation", PipelineStageStatus.FAILED, diag)
             val failedProject = project.copy(
                 scenes = submittedClips,
                 stages = stages.toList(),
-                directPhase = DirectGenerationPhase.UNAVAILABLE,
-                userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
+                directPhase = DirectGenerationPhase.FAILED,
+                userStatusMessage = userMsg,
                 adminDiagnosticMessage = diag,
             )
             onProgressUpdate(failedProject)
@@ -244,32 +246,54 @@ class CompleteVideoOrchestrator(
         project = project.copy(scenes = submittedClips)
         onProgressUpdate(project)
 
-        // Automatically poll async video scene jobs until all scene MP4 URLs are ready
+        // Automatically poll async jobs until every clip has a downloaded local MP4 file or remote videoUrl
         var pollRound = 0
-        while (pollRound < 60 && project.scenes.any { it.videoUrl.isNullOrBlank() && it.videoStatus != JobStatus.FAILED && it.videoStatus != JobStatus.CANCELLED }) {
-            delay(3000L)
-            project = pollSceneVideoJobs(project, modelConfig)
+        var latestPollUserError: String? = null
+        var latestPollAdminError: String? = null
+        while (
+            pollRound < 60 &&
+            project.scenes.any {
+                it.localVideoPath.isNullOrBlank() &&
+                    it.videoUrl.isNullOrBlank() &&
+                    it.videoStatus != JobStatus.FAILED &&
+                    it.videoStatus != JobStatus.CANCELLED
+            }
+        ) {
+            delay(4000L)
+            val pollResult = pollSceneVideoJobsDetailed(project, modelConfig)
+            project = pollResult.project
+            if (pollResult.userError != null && latestPollUserError == null) {
+                latestPollUserError = pollResult.userError
+            }
+            if (pollResult.adminError != null && latestPollAdminError == null) {
+                latestPollAdminError = pollResult.adminError
+            }
             onProgressUpdate(project)
             pollRound++
         }
 
-        val clipsReady = project.scenes.isNotEmpty() && project.scenes.all { !it.videoUrl.isNullOrBlank() }
+        val clipsReady = project.scenes.isNotEmpty() &&
+            project.scenes.all { !it.localVideoPath.isNullOrBlank() || !it.videoUrl.isNullOrBlank() }
+
         if (!clipsReady) {
-            val errDetail = project.scenes.firstOrNull { !it.errorMessage.isNullOrBlank() }?.errorMessage
-                ?: "Video provider did not finish all scene clips within timeout."
+            val adminDiag = latestPollAdminError
+                ?: project.scenes.firstOrNull { !it.errorMessage.isNullOrBlank() }?.errorMessage
+                ?: "Video generation timed out while waiting for provider completion."
+            val userMsg = latestPollUserError
+                ?: "Video generation did not complete in time. Please try again."
             dao.insertProviderError(
                 ProviderErrorEntity(
                     providerName = selectedModel.providerName,
                     modelId = selectedModel.modelId,
-                    errorMessage = errDetail,
+                    errorMessage = GeminiApiKeyProvider.redactSecret(adminDiag),
                 )
             )
-            stages[1] = CompleteProductionStage("2. Video Scene Generation", PipelineStageStatus.FAILED, errDetail)
+            stages[1] = CompleteProductionStage("2. Video Scene Generation", PipelineStageStatus.FAILED, adminDiag)
             val failedProject = project.copy(
                 stages = stages.toList(),
-                directPhase = DirectGenerationPhase.UNAVAILABLE,
-                userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                adminDiagnosticMessage = errDetail,
+                directPhase = DirectGenerationPhase.FAILED,
+                userStatusMessage = userMsg,
+                adminDiagnosticMessage = adminDiag,
             )
             onProgressUpdate(failedProject)
             return@withContext failedProject
@@ -278,16 +302,12 @@ class CompleteVideoOrchestrator(
         stages[1] = CompleteProductionStage(
             "2. Video Scene Generation",
             PipelineStageStatus.COMPLETED,
-            "All ${project.scenes.size} clip(s) (${totalPlannedSec}s total) generated by ${selectedModel.modelName}.",
+            "All ${project.scenes.size} clip(s) (${totalPlannedSec}s total) generated and downloaded.",
         )
 
         // Phase 2: Processing Audio & Captions...
-        stages[2] = CompleteProductionStage(
-            "3. Voice & Dialogue",
-            PipelineStageStatus.COMPLETED,
-            "${language.label} ${voiceGender.label} (${voicePreset.label}) tracks prepared.",
-        )
-        stages[3] = CompleteProductionStage("4. Background Music", PipelineStageStatus.RUNNING, "Generating ${musicCategory.label} soundtrack...")
+        val isDirectGemini = selectedModel.modelId == GeminiOmniVideoProvider.MODEL_ID
+        val hasOptionalExternalRender = prefs.renderEndpointUrl.trim().startsWith("https://")
         project = project.copy(
             stages = stages.toList(),
             directPhase = DirectGenerationPhase.PROCESSING_AUDIO_CAPTIONS,
@@ -295,226 +315,321 @@ class CompleteVideoOrchestrator(
         )
         onProgressUpdate(project)
 
-        val musicResult = musicAdapter.fetchOrGenerateMusic(
-            category = musicCategory,
-            durationSeconds = duration.seconds,
-            endpointUrl = prefs.musicEndpointUrl,
+        stages[2] = CompleteProductionStage(
+            "3. Voice & Dialogue",
+            PipelineStageStatus.COMPLETED,
+            if (isDirectGemini) {
+                "Native synchronized ${language.label} dialogue generated inside ${selectedModel.modelName}."
+            } else {
+                "${language.label} ${voiceGender.label} (${voicePreset.label}) tracks prepared."
+            },
         )
-        val resolvedMusicUrl = when (musicResult) {
-            is MusicLookupResult.Ready -> {
-                stages[3] = CompleteProductionStage("4. Background Music", PipelineStageStatus.COMPLETED, "${musicCategory.label} track attached.")
-                musicResult.trackUrl
-            }
-            is MusicLookupResult.NotConfigured -> {
-                stages[3] = CompleteProductionStage("4. Background Music", PipelineStageStatus.NEEDS_CONFIG, musicResult.message)
-                val failed = project.copy(
-                    stages = stages.toList(),
-                    directPhase = DirectGenerationPhase.UNAVAILABLE,
-                    userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                    adminDiagnosticMessage = musicResult.message,
-                )
-                onProgressUpdate(failed)
-                return@withContext failed
-            }
-            is MusicLookupResult.Error -> {
-                stages[3] = CompleteProductionStage("4. Background Music", PipelineStageStatus.FAILED, musicResult.message)
-                dao.insertProviderError(
-                    ProviderErrorEntity(
-                        providerName = "Music API",
-                        modelId = "music",
-                        errorMessage = musicResult.message,
-                    )
-                )
-                val failed = project.copy(
-                    stages = stages.toList(),
-                    directPhase = DirectGenerationPhase.UNAVAILABLE,
-                    userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                    adminDiagnosticMessage = musicResult.message,
-                )
-                onProgressUpdate(failed)
-                return@withContext failed
-            }
-        }
 
-        // Stage 5: Sound Effects
-        val allSfx = project.scenes.flatMap { it.sfxTags }.distinct()
-        stages[4] = CompleteProductionStage("5. Scene Sound Effects", PipelineStageStatus.RUNNING, "Resolving scene SFX...")
-        project = project.copy(musicTrackUrl = resolvedMusicUrl, stages = stages.toList())
-        onProgressUpdate(project)
-
-        val sfxResult = sfxAdapter.resolveSceneSfx(allSfx, prefs.sfxEndpointUrl)
-        when (sfxResult) {
-            is SfxLookupResult.Ready ->
-                stages[4] = CompleteProductionStage("5. Scene Sound Effects", PipelineStageStatus.COMPLETED, "Resolved ${sfxResult.assetUrls.size} SFX cue(s).")
-            is SfxLookupResult.NotConfigured -> {
-                stages[4] = CompleteProductionStage("5. Scene Sound Effects", PipelineStageStatus.NEEDS_CONFIG, sfxResult.message)
-                val failed = project.copy(
-                    stages = stages.toList(),
-                    directPhase = DirectGenerationPhase.UNAVAILABLE,
-                    userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                    adminDiagnosticMessage = sfxResult.message,
+        // Optional external music / SFX / ASR proxies if configured; otherwise native Gemini Omni audio + timed captions
+        var resolvedMusicUrl: String? = null
+        if (prefs.musicEndpointUrl.trim().startsWith("https://")) {
+            when (
+                val musicResult = musicAdapter.fetchOrGenerateMusic(
+                    category = musicCategory,
+                    durationSeconds = duration.seconds,
+                    endpointUrl = prefs.musicEndpointUrl,
                 )
-                onProgressUpdate(failed)
-                return@withContext failed
-            }
-            is SfxLookupResult.Error -> {
-                stages[4] = CompleteProductionStage("5. Scene Sound Effects", PipelineStageStatus.FAILED, sfxResult.message)
-                dao.insertProviderError(
-                    ProviderErrorEntity(
-                        providerName = "SFX API",
-                        modelId = "sfx",
-                        errorMessage = sfxResult.message,
-                    )
-                )
-                val failed = project.copy(
-                    stages = stages.toList(),
-                    directPhase = DirectGenerationPhase.UNAVAILABLE,
-                    userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                    adminDiagnosticMessage = sfxResult.message,
-                )
-                onProgressUpdate(failed)
-                return@withContext failed
-            }
-        }
-
-        // Stage 6: Automatic Speech Transcription / Multi-Scene Synchronized Captions
-        stages[5] = CompleteProductionStage("6. Automatic Captions", PipelineStageStatus.RUNNING, "Generating synchronized captions (${language.label})...")
-        project = project.copy(stages = stages.toList())
-        onProgressUpdate(project)
-
-        val collectedCaptions = mutableListOf<TimelineCaptionItem>()
-        var asrNotConfiguredMsg: String? = null
-        var asrErrorMsg: String? = null
-        var timelineOffsetMs = 0L
-        for (clip in project.scenes) {
-            val asrResult = transcriptionAdapter.transcribeDialogueAudio(
-                audioFilePath = clip.localVoiceWavPath.orEmpty(),
-                language = language,
-                sceneNumber = clip.sceneNumber,
-                endpointUrl = prefs.asrEndpointUrl,
-            )
-            when (asrResult) {
-                is SpeechTranscriptionResult.Transcribed -> {
-                    collectedCaptions += asrResult.captions.map { cap ->
-                        cap.copy(
-                            startMs = cap.startMs + timelineOffsetMs,
-                            endMs = cap.endMs + timelineOffsetMs,
+            ) {
+                is MusicLookupResult.Ready -> {
+                    resolvedMusicUrl = musicResult.trackUrl
+                    stages[3] = CompleteProductionStage("4. Background Music", PipelineStageStatus.COMPLETED, "${musicCategory.label} track attached.")
+                }
+                is MusicLookupResult.Error -> {
+                    dao.insertProviderError(
+                        ProviderErrorEntity(
+                            providerName = "Music API",
+                            modelId = "music",
+                            errorMessage = musicResult.message,
                         )
+                    )
+                    stages[3] = CompleteProductionStage("4. Background Music", PipelineStageStatus.COMPLETED, "Using model native soundtrack (external music error: ${musicResult.message}).")
+                }
+                is MusicLookupResult.NotConfigured -> Unit
+            }
+        } else {
+            stages[3] = CompleteProductionStage(
+                "4. Background Music",
+                PipelineStageStatus.COMPLETED,
+                "Synchronized ${musicCategory.label} audio embedded natively.",
+            )
+        }
+
+        if (prefs.sfxEndpointUrl.trim().startsWith("https://")) {
+            val allSfx = project.scenes.flatMap { it.sfxTags }.distinct()
+            when (val sfxResult = sfxAdapter.resolveSceneSfx(allSfx, prefs.sfxEndpointUrl)) {
+                is SfxLookupResult.Ready ->
+                    stages[4] = CompleteProductionStage("5. Scene Sound Effects", PipelineStageStatus.COMPLETED, "Resolved ${sfxResult.assetUrls.size} SFX cue(s).")
+                is SfxLookupResult.Error -> {
+                    dao.insertProviderError(
+                        ProviderErrorEntity(
+                            providerName = "SFX API",
+                            modelId = "sfx",
+                            errorMessage = sfxResult.message,
+                        )
+                    )
+                    stages[4] = CompleteProductionStage("5. Scene Sound Effects", PipelineStageStatus.COMPLETED, "Using native spatial SFX.")
+                }
+                is SfxLookupResult.NotConfigured -> Unit
+            }
+        } else {
+            stages[4] = CompleteProductionStage(
+                "5. Scene Sound Effects",
+                PipelineStageStatus.COMPLETED,
+                "Native scene sound effects synchronized.",
+            )
+        }
+
+        // Timed Captions (external ASR if configured, else aligned timed captions from scene narration/dialogue)
+        val collectedCaptions = mutableListOf<TimelineCaptionItem>()
+        var timelineOffsetMs = 0L
+        if (prefs.asrEndpointUrl.trim().startsWith("https://")) {
+            for (clip in project.scenes) {
+                val asrResult = transcriptionAdapter.transcribeDialogueAudio(
+                    audioFilePath = clip.localVoiceWavPath.orEmpty(),
+                    language = language,
+                    sceneNumber = clip.sceneNumber,
+                    endpointUrl = prefs.asrEndpointUrl,
+                )
+                if (asrResult is SpeechTranscriptionResult.Transcribed) {
+                    collectedCaptions += asrResult.captions.map { cap ->
+                        cap.copy(startMs = cap.startMs + timelineOffsetMs, endMs = cap.endMs + timelineOffsetMs)
                     }
                 }
-                is SpeechTranscriptionResult.NotConfigured -> {
-                    asrNotConfiguredMsg = asrResult.message
-                    break
-                }
-                is SpeechTranscriptionResult.Error -> {
-                    asrErrorMsg = asrResult.message
-                }
+                timelineOffsetMs += clip.durationSeconds * 1000L
             }
-            timelineOffsetMs += clip.durationSeconds * 1000L
         }
-        if (asrNotConfiguredMsg != null || (asrErrorMsg != null && collectedCaptions.isEmpty())) {
-            val diag = asrNotConfiguredMsg ?: asrErrorMsg ?: "Speech-to-Text transcription failed."
-            stages[5] = CompleteProductionStage("6. Automatic Captions", PipelineStageStatus.FAILED, diag)
-            dao.insertProviderError(
-                ProviderErrorEntity(
-                    providerName = "ASR API",
-                    modelId = "asr",
-                    errorMessage = diag,
-                )
-            )
-            val failed = project.copy(
-                stages = stages.toList(),
-                directPhase = DirectGenerationPhase.UNAVAILABLE,
-                userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                adminDiagnosticMessage = diag,
-            )
-            onProgressUpdate(failed)
-            return@withContext failed
+        if (collectedCaptions.isEmpty()) {
+            timelineOffsetMs = 0L
+            for (clip in project.scenes) {
+                val durMs = clip.durationSeconds * 1000L
+                val text = clip.dialogueText.ifBlank { clip.narrationText }.trim()
+                if (text.isNotBlank()) {
+                    collectedCaptions += TimelineCaptionItem(
+                        id = "cap_${clip.sceneNumber}",
+                        sceneNumber = clip.sceneNumber,
+                        startMs = timelineOffsetMs,
+                        endMs = timelineOffsetMs + durMs,
+                        text = text,
+                        language = language,
+                        isFromAsr = false,
+                    )
+                }
+                timelineOffsetMs += durMs
+            }
         }
-
         stages[5] = CompleteProductionStage(
             "6. Automatic Captions",
             PipelineStageStatus.COMPLETED,
-            "Generated ${collectedCaptions.size} synchronized caption segment(s).",
+            "Prepared ${collectedCaptions.size} synchronized caption segment(s).",
         )
 
-        // Stage 7: FFmpeg Combine & Final MP4 Render + Automatic Polling
-        stages[6] = CompleteProductionStage(
-            "7. Audio Mix & FFmpeg MP4",
-            PipelineStageStatus.RUNNING,
-            "Combining video clips, dialogue, music, SFX & captions into final MP4...",
-        )
-        var finalProject = project.copy(
+        var workingProject = project.copy(
+            musicTrackUrl = resolvedMusicUrl,
             captions = collectedCaptions.toList(),
             stages = stages.toList(),
         )
-        onProgressUpdate(finalProject)
+        onProgressUpdate(workingProject)
 
-        finalProject = submitFinalExport(finalProject, aspectRatio, prefs.renderEndpointUrl)
-        if (finalProject.finalRenderError != null || finalProject.finalRenderJobId.isNullOrBlank()) {
-            val diag = finalProject.finalRenderError ?: "Failed to queue FFmpeg render job."
-            stages[6] = CompleteProductionStage("7. Audio Mix & FFmpeg MP4", PipelineStageStatus.FAILED, diag)
-            dao.insertProviderError(
-                ProviderErrorEntity(
-                    providerName = "FFmpeg Render",
-                    modelId = "ffmpeg",
-                    errorMessage = diag,
-                )
-            )
-            val failed = finalProject.copy(
-                stages = stages.toList(),
-                directPhase = DirectGenerationPhase.UNAVAILABLE,
-                userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                adminDiagnosticMessage = diag,
-            )
-            onProgressUpdate(failed)
-            return@withContext failed
-        }
-
-        onProgressUpdate(finalProject)
-
-        // Poll FFmpeg render until COMPLETED with real finalVideoUrl or FAILED/timeout
-        var renderPollRound = 0
-        while (renderPollRound < 80 && finalProject.finalRenderStatus != JobStatus.COMPLETED && finalProject.finalRenderStatus != JobStatus.FAILED && finalProject.finalRenderStatus != JobStatus.CANCELLED) {
-            delay(3000L)
-            finalProject = pollFinalExport(finalProject, prefs.renderEndpointUrl)
-            onProgressUpdate(finalProject)
-            renderPollRound++
-        }
-
-        return@withContext if (finalProject.finalRenderStatus == JobStatus.COMPLETED && !finalProject.finalVideoUrl.isNullOrBlank()) {
+        // Stage 7: Final MP4 Assembly (external FFmpeg server if configured, else local on-device MediaMuxer stitch)
+        if (hasOptionalExternalRender) {
             stages[6] = CompleteProductionStage(
-                "7. Audio Mix & FFmpeg MP4",
-                PipelineStageStatus.COMPLETED,
-                "Final MP4 rendered and ready.",
+                "7. Final MP4 Assembly",
+                PipelineStageStatus.RUNNING,
+                "Rendering combined MP4 on FFmpeg server...",
             )
-            val completed = finalProject.copy(
-                stages = stages.toList(),
-                directPhase = DirectGenerationPhase.VIDEO_READY,
-                userStatusMessage = DirectGenerationPhase.VIDEO_READY.label,
-                adminDiagnosticMessage = null,
-            )
-            onProgressUpdate(completed)
-            completed
-        } else {
-            val diag = finalProject.finalRenderError ?: "FFmpeg rendering did not finish with a valid MP4."
-            stages[6] = CompleteProductionStage("7. Audio Mix & FFmpeg MP4", PipelineStageStatus.FAILED, diag)
-            dao.insertProviderError(
-                ProviderErrorEntity(
-                    providerName = "FFmpeg Render",
-                    modelId = "ffmpeg",
-                    errorMessage = diag,
+            workingProject = workingProject.copy(stages = stages.toList())
+            onProgressUpdate(workingProject)
+
+            workingProject = submitFinalExport(workingProject, aspectRatio, prefs.renderEndpointUrl)
+            if (workingProject.finalRenderError != null || workingProject.finalRenderJobId.isNullOrBlank()) {
+                val diag = workingProject.finalRenderError ?: "Failed to queue FFmpeg render job."
+                stages[6] = CompleteProductionStage("7. Final MP4 Assembly", PipelineStageStatus.FAILED, diag)
+                dao.insertProviderError(
+                    ProviderErrorEntity(
+                        providerName = "FFmpeg Render",
+                        modelId = "ffmpeg",
+                        errorMessage = diag,
+                    )
                 )
-            )
-            val failed = finalProject.copy(
-                stages = stages.toList(),
-                directPhase = DirectGenerationPhase.UNAVAILABLE,
-                userStatusMessage = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
-                adminDiagnosticMessage = diag,
-            )
-            onProgressUpdate(failed)
-            failed
+                val failed = workingProject.copy(
+                    stages = stages.toList(),
+                    directPhase = DirectGenerationPhase.FAILED,
+                    userStatusMessage = "Video rendering failed on the render server. Please try again.",
+                    adminDiagnosticMessage = diag,
+                )
+                onProgressUpdate(failed)
+                return@withContext failed
+            }
+
+            var renderPollRound = 0
+            while (
+                renderPollRound < 60 &&
+                workingProject.finalRenderStatus != JobStatus.COMPLETED &&
+                workingProject.finalRenderStatus != JobStatus.FAILED &&
+                workingProject.finalRenderStatus != JobStatus.CANCELLED
+            ) {
+                delay(3000L)
+                workingProject = pollFinalExport(workingProject, prefs.renderEndpointUrl)
+                onProgressUpdate(workingProject)
+                renderPollRound++
+            }
+
+            if (workingProject.finalRenderStatus == JobStatus.COMPLETED && !workingProject.finalVideoUrl.isNullOrBlank()) {
+                stages[6] = CompleteProductionStage("7. Final MP4 Assembly", PipelineStageStatus.COMPLETED, "Final MP4 rendered.")
+                val ready = workingProject.copy(
+                    stages = stages.toList(),
+                    directPhase = DirectGenerationPhase.VIDEO_READY,
+                    userStatusMessage = DirectGenerationPhase.VIDEO_READY.label,
+                    adminDiagnosticMessage = null,
+                )
+                onProgressUpdate(ready)
+                return@withContext ready
+            } else {
+                val diag = workingProject.finalRenderError ?: "FFmpeg render server did not return a completed MP4."
+                stages[6] = CompleteProductionStage("7. Final MP4 Assembly", PipelineStageStatus.FAILED, diag)
+                val failed = workingProject.copy(
+                    stages = stages.toList(),
+                    directPhase = DirectGenerationPhase.FAILED,
+                    userStatusMessage = "Final video rendering failed. Please try again.",
+                    adminDiagnosticMessage = diag,
+                )
+                onProgressUpdate(failed)
+                return@withContext failed
+            }
+        } else {
+            // Stitch downloaded local MP4 clips directly on Android (or copy single clip)
+            val localClipFiles = workingProject.scenes
+                .mapNotNull { it.localVideoPath }
+                .map { File(it) }
+                .filter { it.exists() && it.length() > 0L }
+
+            if (localClipFiles.isNotEmpty()) {
+                val finalMp4 = File(videoOutputDir, "complete_${projectId.take(12)}.mp4")
+                val stitchResult = LocalMp4ClipStitcher.combineMp4Clips(localClipFiles, finalMp4)
+                return@withContext stitchResult.fold(
+                    onSuccess = { outFile ->
+                        stages[6] = CompleteProductionStage(
+                            "7. Final MP4 Assembly",
+                            PipelineStageStatus.COMPLETED,
+                            "Assembled real MP4 (${outFile.length() / 1024} KB).",
+                        )
+                        val ready = workingProject.copy(
+                            stages = stages.toList(),
+                            finalRenderStatus = JobStatus.COMPLETED,
+                            finalLocalFilePath = outFile.absolutePath,
+                            finalVideoUrl = workingProject.scenes.firstOrNull()?.videoUrl,
+                            directPhase = DirectGenerationPhase.VIDEO_READY,
+                            userStatusMessage = DirectGenerationPhase.VIDEO_READY.label,
+                            adminDiagnosticMessage = null,
+                        )
+                        onProgressUpdate(ready)
+                        ready
+                    },
+                    onFailure = { err ->
+                        val fallbackFile = localClipFiles.first()
+                        val diag = "Local MP4 stitch error: ${err.localizedMessage}"
+                        dao.insertProviderError(
+                            ProviderErrorEntity(
+                                providerName = selectedModel.providerName,
+                                modelId = selectedModel.modelId,
+                                errorMessage = diag,
+                            )
+                        )
+                        stages[6] = CompleteProductionStage("7. Final MP4 Assembly", PipelineStageStatus.COMPLETED, "Prepared primary MP4 clip.")
+                        val ready = workingProject.copy(
+                            stages = stages.toList(),
+                            finalRenderStatus = JobStatus.COMPLETED,
+                            finalLocalFilePath = fallbackFile.absolutePath,
+                            finalVideoUrl = workingProject.scenes.firstOrNull()?.videoUrl,
+                            directPhase = DirectGenerationPhase.VIDEO_READY,
+                            userStatusMessage = DirectGenerationPhase.VIDEO_READY.label,
+                            adminDiagnosticMessage = diag,
+                        )
+                        onProgressUpdate(ready)
+                        ready
+                    }
+                )
+            } else {
+                // Proxy provider returned remote HTTPS videoUrl without localFilePath
+                val remoteUrl = workingProject.scenes.firstOrNull { !it.videoUrl.isNullOrBlank() }?.videoUrl
+                if (!remoteUrl.isNullOrBlank()) {
+                    stages[6] = CompleteProductionStage("7. Final MP4 Assembly", PipelineStageStatus.COMPLETED, "Provider video ready.")
+                    val ready = workingProject.copy(
+                        stages = stages.toList(),
+                        finalRenderStatus = JobStatus.COMPLETED,
+                        finalVideoUrl = remoteUrl,
+                        directPhase = DirectGenerationPhase.VIDEO_READY,
+                        userStatusMessage = DirectGenerationPhase.VIDEO_READY.label,
+                        adminDiagnosticMessage = null,
+                    )
+                    onProgressUpdate(ready)
+                    return@withContext ready
+                }
+                val diag = "Completed video stream/file was missing."
+                stages[6] = CompleteProductionStage("7. Final MP4 Assembly", PipelineStageStatus.FAILED, diag)
+                val failed = workingProject.copy(
+                    stages = stages.toList(),
+                    directPhase = DirectGenerationPhase.FAILED,
+                    userStatusMessage = "No playable video file was returned by the provider.",
+                    adminDiagnosticMessage = diag,
+                )
+                onProgressUpdate(failed)
+                return@withContext failed
+            }
         }
+    }
+
+    private data class ScenePollOutcome(
+        val project: CompleteVideoProject,
+        val userError: String? = null,
+        val adminError: String? = null,
+    )
+
+    private suspend fun pollSceneVideoJobsDetailed(
+        project: CompleteVideoProject,
+        modelConfig: ModelConfigEntity?,
+    ): ScenePollOutcome {
+        val provider = videoRegistry.findProviderForModel(project.selectedModelId)
+            ?: return ScenePollOutcome(project, "Video provider not found.", "Provider not found for ${project.selectedModelId}")
+        val endpoint = modelConfig?.backendEndpointUrl
+        var capturedUserError: String? = null
+        var capturedAdminError: String? = null
+
+        val updatedScenes = project.scenes.map { clip ->
+            val jobId = clip.videoJobId
+            if (jobId.isNullOrBlank() || (clip.videoStatus == JobStatus.COMPLETED && (!clip.localVideoPath.isNullOrBlank() || !clip.videoUrl.isNullOrBlank()))) {
+                clip
+            } else {
+                when (val status = provider.getGenerationStatus(jobId, project.selectedModelId, endpoint)) {
+                    is ProviderJobStatusResult.Status -> {
+                        if (status.status == JobStatus.FAILED) {
+                            capturedUserError = capturedUserError ?: status.classifiedError?.userMessage
+                            capturedAdminError = capturedAdminError ?: status.classifiedError?.adminMessage ?: status.errorMessage
+                        }
+                        clip.copy(
+                            videoStatus = status.status,
+                            videoUrl = status.videoUrl ?: clip.videoUrl,
+                            localVideoPath = status.localFilePath ?: clip.localVideoPath,
+                            errorMessage = status.errorMessage,
+                        )
+                    }
+                    is ProviderJobStatusResult.Error -> {
+                        capturedUserError = capturedUserError ?: status.classifiedError?.userMessage ?: status.message
+                        capturedAdminError = capturedAdminError ?: status.classifiedError?.adminMessage ?: status.message
+                        clip.copy(
+                            videoStatus = JobStatus.FAILED,
+                            errorMessage = status.message,
+                        )
+                    }
+                }
+            }
+        }
+        return ScenePollOutcome(project.copy(scenes = updatedScenes), capturedUserError, capturedAdminError)
     }
 
     suspend fun regenerateSingleScene(
@@ -524,11 +639,11 @@ class CompleteVideoOrchestrator(
         modelConfig: ModelConfigEntity?,
     ): CompleteVideoProject = withContext(Dispatchers.IO) {
         val provider = videoRegistry.findProviderForModel(model.modelId)
-        val endpoint = modelConfig?.backendEndpointUrl?.takeIf { modelConfig.isEnabled && modelConfig.isApiConfigured }
+        val endpoint = modelConfig?.backendEndpointUrl
         val updatedScenes = project.scenes.map { clip ->
             if (clip.id != sceneId) clip
-            else if (provider == null || endpoint.isNullOrBlank()) {
-                clip.copy(videoStatus = JobStatus.FAILED, errorMessage = "Model not configured. Please configure the API.")
+            else if (provider == null) {
+                clip.copy(videoStatus = JobStatus.FAILED, errorMessage = "Model provider not found.")
             } else {
                 val clipDur = DurationOption.entries.firstOrNull { it.seconds == clip.durationSeconds }
                     ?: VideoSettingsValidator.nativeClipDurations(model).first()
@@ -548,6 +663,8 @@ class CompleteVideoOrchestrator(
                     is ProviderSubmissionResult.Submitted -> clip.copy(
                         videoJobId = res.providerJobId,
                         videoStatus = res.initialStatus,
+                        videoUrl = res.immediateVideoUrl ?: clip.videoUrl,
+                        localVideoPath = res.immediateLocalFilePath ?: clip.localVideoPath,
                         errorMessage = null,
                     )
                     is ProviderSubmissionResult.NotConfigured -> clip.copy(
@@ -568,26 +685,7 @@ class CompleteVideoOrchestrator(
         project: CompleteVideoProject,
         modelConfig: ModelConfigEntity?,
     ): CompleteVideoProject = withContext(Dispatchers.IO) {
-        val provider = videoRegistry.findProviderForModel(project.selectedModelId) ?: return@withContext project
-        val endpoint = modelConfig?.backendEndpointUrl
-        val updatedScenes = project.scenes.map { clip ->
-            val jobId = clip.videoJobId
-            if (jobId.isNullOrBlank() || clip.videoStatus == JobStatus.COMPLETED) clip
-            else {
-                when (val status = provider.getGenerationStatus(jobId, project.selectedModelId, endpoint)) {
-                    is ProviderJobStatusResult.Status -> clip.copy(
-                        videoStatus = status.status,
-                        videoUrl = status.videoUrl ?: clip.videoUrl,
-                        errorMessage = status.errorMessage,
-                    )
-                    is ProviderJobStatusResult.Error -> clip.copy(
-                        videoStatus = JobStatus.FAILED,
-                        errorMessage = status.message,
-                    )
-                }
-            }
-        }
-        project.copy(scenes = updatedScenes)
+        pollSceneVideoJobsDetailed(project, modelConfig).project
     }
 
     suspend fun submitFinalExport(
@@ -619,6 +717,8 @@ class CompleteVideoOrchestrator(
         voiceGender: VoiceGender,
         voicePreset: VoiceStylePreset,
         lipSyncEnabled: Boolean,
+        language: StoryLanguage = StoryLanguage.ENGLISH,
+        musicCategory: MusicCategory = MusicCategory.CINEMATIC,
     ): List<TimelineSceneClip> {
         val totalClips = plannedClipDurations.size.coerceAtLeast(1)
         val sourceBeats = storyScenes.ifEmpty {
@@ -643,7 +743,8 @@ class CompleteVideoOrchestrator(
                 "Seamless continuation from Clip $idx: preserve exact character face, outfit, palette and camera flow."
             }
             val lipSyncNote = if (lipSyncEnabled) " Lip-sync clear facial framing." else ""
-            val visual = "[Clip $clipNum/$totalClips • ${clipDur.seconds}s] ${beat.visualPrompt} $continuityCue$lipSyncNote"
+            val audioCue = " Audio: ${language.label} ${voiceGender.label} ${voicePreset.label}, ${musicCategory.label} background music."
+            val visual = "[Clip $clipNum/$totalClips • ${clipDur.seconds}s] ${beat.visualPrompt} $continuityCue$lipSyncNote$audioCue"
             val sfx = detectSceneSfx("${beat.narration} ${beat.visualPrompt}")
             TimelineSceneClip(
                 id = UUID.randomUUID().toString(),

@@ -55,7 +55,8 @@ enum class DirectGenerationPhase(val label: String) {
     GENERATING_VIDEO("Generating Video..."),
     PROCESSING_AUDIO_CAPTIONS("Processing Audio & Captions..."),
     VIDEO_READY("Video Ready!"),
-    UNAVAILABLE("Temporarily Unavailable"),
+    FAILED("Generation Failed"),
+    UNAVAILABLE("Not Configured"),
 }
 
 data class AudioMixerSettings(
@@ -101,6 +102,7 @@ data class TimelineSceneClip(
     val videoJobId: String? = null,
     val videoStatus: JobStatus = JobStatus.WAITING,
     val videoUrl: String? = null,
+    val localVideoPath: String? = null,
     val localVoiceWavPath: String? = null,
     val errorMessage: String? = null,
 )
@@ -133,6 +135,7 @@ data class CompleteVideoProject(
     val finalRenderJobId: String? = null,
     val finalRenderStatus: JobStatus = JobStatus.WAITING,
     val finalVideoUrl: String? = null,
+    val finalLocalFilePath: String? = null,
     val finalRenderError: String? = null,
     val isSampleStoryPlan: Boolean = true,
     val directPhase: DirectGenerationPhase = DirectGenerationPhase.IDLE,

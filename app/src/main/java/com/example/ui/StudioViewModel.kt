@@ -6,7 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiRepository
 import com.example.ai.AiStoryBreakdownResult
-import com.example.ai.PlaceholderAiRepository
+import com.example.ai.GeminiTextAiRepository
 import com.example.data.local.CreationEntity
 import com.example.data.local.GenerationJobEntity
 import com.example.data.local.ModelConfigEntity
@@ -47,6 +47,10 @@ import com.example.tts.TtsUiStatus
 import com.example.tts.TtsVoiceOption
 import com.example.tts.VoiceGender
 import com.example.util.NetworkMonitor
+import com.example.video.AdminApiDiagnosticRunner
+import com.example.video.ApiDiagnosticReport
+import com.example.video.GeminiApiKeyProvider
+import com.example.video.GeminiOmniVideoProvider
 import com.example.video.VideoProviderRegistry
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,20 +61,22 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
+    private val videoOutputDir = File(application.filesDir, "videos").apply { mkdirs() }
     private val database = StudioDatabase.getInstance(application)
     private val preferences = StudioPreferences(application)
-    private val registry = VideoProviderRegistry()
+    private val registry = VideoProviderRegistry(videoStorageDir = videoOutputDir)
     private val repository = StudioRepository(
         context = application,
         dao = database.studioDao(),
         preferences = preferences,
         registry = registry,
     )
-    private val aiRepository: AiRepository = PlaceholderAiRepository()
+    private val aiRepository: AiRepository = GeminiTextAiRepository()
     private val orchestrator = CompleteVideoOrchestrator(
         aiRepository = aiRepository,
         videoRegistry = registry,
@@ -79,7 +85,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         transcriptionAdapter = ServerSpeechTranscriptionAdapter(),
         renderMixerAdapter = ServerFfmpegRenderMixerAdapter(),
         dao = database.studioDao(),
+        videoOutputDir = videoOutputDir,
     )
+    private val diagnosticRunner = AdminApiDiagnosticRunner(cacheDir = application.cacheDir)
     private val networkMonitor = NetworkMonitor(application)
     val ttsManager = StudioTtsManager(application)
 
@@ -146,7 +154,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val ttsVoices: StateFlow<List<TtsVoiceOption>> = ttsManager.availableVoices
 
     val allModels: List<VideoModelSpec> = registry.allModels
-    val isFirebaseAiConnected: Boolean = aiRepository.isFirebaseConnected
+    val isFirebaseAiConnected: Boolean = aiRepository.isLiveAiConfigured
 
     // Selected studio model shared across creation screens
     private val _selectedModelId = MutableStateFlow("")
@@ -236,10 +244,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         registry.findModelSpec(_selectedModelId.value) ?: registry.allModels.first()
 
     fun availabilityFor(modelId: String, configs: List<ModelConfigEntity>): ModelAvailability {
-        val cfg = configs.firstOrNull { it.modelId == modelId } ?: return ModelAvailability.NOT_CONFIGURED
+        val cfg = configs.firstOrNull { it.modelId == modelId }
+        val isDirectGemini = modelId == GeminiOmniVideoProvider.MODEL_ID && GeminiApiKeyProvider.isConfigured()
         return when {
-            !cfg.isEnabled -> ModelAvailability.DISABLED_BY_ADMIN
-            cfg.isApiConfigured && cfg.backendEndpointUrl.startsWith("https://") -> ModelAvailability.AVAILABLE
+            cfg != null && !cfg.isEnabled -> ModelAvailability.DISABLED_BY_ADMIN
+            isDirectGemini -> ModelAvailability.AVAILABLE
+            cfg != null && cfg.isApiConfigured && cfg.backendEndpointUrl.startsWith("https://") -> ModelAvailability.AVAILABLE
             else -> ModelAvailability.NOT_CONFIGURED
         }
     }
@@ -631,8 +641,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 _completeProject.value = result
                 val readyUrl = result.finalVideoUrl
+                val readyLocal = result.finalLocalFilePath
                 val uid = prefs.value.currentUserId
-                if (result.directPhase == DirectGenerationPhase.VIDEO_READY && !readyUrl.isNullOrBlank() && !uid.isNullOrBlank()) {
+                if (
+                    result.directPhase == DirectGenerationPhase.VIDEO_READY &&
+                    (!readyLocal.isNullOrBlank() || !readyUrl.isNullOrBlank()) &&
+                    !uid.isNullOrBlank()
+                ) {
                     repository.saveCompletedDirectVideo(
                         userId = uid,
                         title = result.title,
@@ -642,10 +657,43 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         aspectRatio = aspectRatio,
                         duration = duration,
                         videoUrl = readyUrl,
+                        localFilePath = readyLocal,
                     )
                 }
             } finally {
                 _isRunningCompletePipeline.value = false
+            }
+        }
+    }
+
+    private val _apiDiagnosticReport = MutableStateFlow<ApiDiagnosticReport?>(null)
+    val apiDiagnosticReport: StateFlow<ApiDiagnosticReport?> = _apiDiagnosticReport.asStateFlow()
+
+    private val _isRunningApiTest = MutableStateFlow(false)
+    val isRunningApiTest: StateFlow<Boolean> = _isRunningApiTest.asStateFlow()
+
+    fun adminRunApiTest(includeLiveVideo: Boolean) {
+        viewModelScope.launch {
+            clearFeedback()
+            if (currentUser.value?.role != "ADMIN") {
+                _studioError.value = "Admin role required to run API diagnostics."
+                return@launch
+            }
+            _isRunningApiTest.value = true
+            try {
+                val report = diagnosticRunner.runDiagnostics(includeLiveVideoGeneration = includeLiveVideo)
+                _apiDiagnosticReport.value = report
+                report.checks.filter { !it.passed }.forEach { check ->
+                    database.studioDao().insertProviderError(
+                        ProviderErrorEntity(
+                            providerName = "API Diagnostic",
+                            modelId = GeminiOmniVideoProvider.MODEL_ID,
+                            errorMessage = "${check.stepName}: ${check.detail}",
+                        )
+                    )
+                }
+            } finally {
+                _isRunningApiTest.value = false
             }
         }
     }

@@ -6,9 +6,10 @@ import com.example.model.GenerationType
 import com.example.model.ModelAvailability
 import com.example.model.StoryLanguage
 import com.example.model.VideoModelSpec
+import com.example.video.GeminiOmniVideoProvider
 
 object VideoSettingsValidator {
-    const val VEO_2_MODEL_ID = "veo-2.0-generate-001"
+    const val DEFAULT_VIDEO_MODEL_ID = GeminiOmniVideoProvider.MODEL_ID
 
     fun availableVideoModels(
         allModels: List<VideoModelSpec>,
@@ -26,7 +27,7 @@ object VideoSettingsValidator {
         if (availableModels.isEmpty()) return null
         return availableModels.firstOrNull { it.modelId == currentSelectedModelId }
             ?: availableModels.firstOrNull { it.modelId == preferredModelId }
-            ?: availableModels.firstOrNull { it.modelId == VEO_2_MODEL_ID }
+            ?: availableModels.firstOrNull { it.modelId == DEFAULT_VIDEO_MODEL_ID }
             ?: availableModels.first()
     }
 
@@ -58,13 +59,14 @@ object VideoSettingsValidator {
         val supported = supportedDurations(model)
         return when {
             requested in supported -> requested
+            DurationOption.SEC_15 in supported -> DurationOption.SEC_15
             DurationOption.SEC_30 in supported -> DurationOption.SEC_30
             else -> supported.last()
         }
     }
 
     fun nativeClipDurations(model: VideoModelSpec?): List<DurationOption> {
-        if (model == null) return listOf(DurationOption.SEC_5, DurationOption.SEC_10)
+        if (model == null) return listOf(DurationOption.SEC_5, DurationOption.SEC_10, DurationOption.SEC_15)
         return model.supportedDurations
             .filter { it.seconds <= model.maxSingleClipSeconds }
             .ifEmpty { listOf(model.supportedDurations.firstOrNull() ?: DurationOption.SEC_5) }
@@ -72,8 +74,7 @@ object VideoSettingsValidator {
 
     /**
      * Partitions [targetSeconds] into consecutive single-request clip durations supported by [model]
-     * using minimum-clip-count DP so FFmpeg stitching matches [targetSeconds] accurately
-     * (e.g. 30s -> [10s, 10s, 10s], 60s -> [10s x 6], 15s -> [10s, 5s]).
+     * using minimum-clip-count DP (e.g. 15s -> [15s], 30s -> [15s, 15s], 60s -> [15s x 4]).
      */
     fun planConsecutiveClips(
         targetSeconds: Int,
@@ -102,7 +103,7 @@ object VideoSettingsValidator {
     }
 
     const val USER_UNAVAILABLE_MESSAGE =
-        "Video generation is temporarily unavailable. Please contact the administrator."
+        "Video generation credentials are not configured yet. Please contact the administrator."
 
     data class BackendReadinessReport(
         val isReady: Boolean,
@@ -112,31 +113,30 @@ object VideoSettingsValidator {
     )
 
     fun validateBackendReadiness(
+        modelId: String,
         videoEndpointUrl: String?,
         modelEnabled: Boolean,
         modelApiConfigured: Boolean,
-        musicEndpointUrl: String?,
-        sfxEndpointUrl: String?,
-        asrEndpointUrl: String?,
-        renderEndpointUrl: String?,
+        hasGeminiApiKey: Boolean,
     ): BackendReadinessReport {
-        val missing = mutableListOf<String>()
-        if (!modelEnabled || !modelApiConfigured || videoEndpointUrl.isNullOrBlank() || !videoEndpointUrl.startsWith("https://")) {
-            missing += "Video Generation API"
+        if (!modelEnabled) {
+            return BackendReadinessReport(
+                isReady = false,
+                missingServices = listOf("Model Disabled"),
+                userMessage = "The selected video model is currently disabled by an administrator.",
+                adminDetails = "$modelId is disabled in Admin Settings.",
+            )
         }
-        if (musicEndpointUrl.isNullOrBlank() || !musicEndpointUrl.startsWith("https://")) {
-            missing += "Music API"
+
+        val hasProxy = !videoEndpointUrl.isNullOrBlank() && videoEndpointUrl.trim().startsWith("https://")
+        val isDirectGeminiModel = modelId == GeminiOmniVideoProvider.MODEL_ID
+        val videoReady = if (isDirectGeminiModel) {
+            hasGeminiApiKey || (modelApiConfigured && hasProxy)
+        } else {
+            modelApiConfigured && hasProxy
         }
-        if (sfxEndpointUrl.isNullOrBlank() || !sfxEndpointUrl.startsWith("https://")) {
-            missing += "Sound Effects API"
-        }
-        if (asrEndpointUrl.isNullOrBlank() || !asrEndpointUrl.startsWith("https://")) {
-            missing += "Speech-to-Text (ASR) API"
-        }
-        if (renderEndpointUrl.isNullOrBlank() || !renderEndpointUrl.startsWith("https://")) {
-            missing += "FFmpeg Render Server"
-        }
-        return if (missing.isEmpty()) {
+
+        return if (videoReady) {
             BackendReadinessReport(
                 isReady = true,
                 missingServices = emptyList(),
@@ -144,11 +144,16 @@ object VideoSettingsValidator {
                 adminDetails = null,
             )
         } else {
+            val detail = if (isDirectGeminiModel) {
+                "GEMINI_API_KEY is missing or still set to placeholder. Add a paid-tier GEMINI_API_KEY in AI Studio Secrets (or configure an HTTPS proxy in Admin Settings)."
+            } else {
+                "$modelId requires an administrator-configured HTTPS backend proxy URL."
+            }
             BackendReadinessReport(
                 isReady = false,
-                missingServices = missing,
+                missingServices = listOf("Video Generation API"),
                 userMessage = USER_UNAVAILABLE_MESSAGE,
-                adminDetails = "Missing HTTPS backend configuration: ${missing.joinToString(", ")}.",
+                adminDetails = detail,
             )
         }
     }

@@ -2,7 +2,6 @@ package com.example.video
 
 import com.example.model.AspectRatioOption
 import com.example.model.DurationOption
-import com.example.model.GenerationType
 import com.example.model.JobStatus
 import com.example.model.VideoModelSpec
 import com.example.model.VideoStyle
@@ -33,23 +32,41 @@ data class ImageToVideoRequest(
 )
 
 sealed interface ProviderSubmissionResult {
-    data class Submitted(val providerJobId: String, val initialStatus: JobStatus = JobStatus.WAITING) : ProviderSubmissionResult
-    data class NotConfigured(val message: String = "Model not configured. Please configure the API.") : ProviderSubmissionResult
-    data class Error(val message: String) : ProviderSubmissionResult
+    data class Submitted(
+        val providerJobId: String,
+        val initialStatus: JobStatus = JobStatus.WAITING,
+        val immediateVideoUrl: String? = null,
+        val immediateLocalFilePath: String? = null,
+    ) : ProviderSubmissionResult
+
+    data class NotConfigured(
+        val message: String = "Model not configured. Please configure the API.",
+        val classifiedError: ClassifiedApiError = ApiErrorClassifier.missingCredentialsError(message),
+    ) : ProviderSubmissionResult
+
+    data class Error(
+        val message: String,
+        val classifiedError: ClassifiedApiError? = null,
+    ) : ProviderSubmissionResult
 }
 
 sealed interface ProviderJobStatusResult {
     data class Status(
         val status: JobStatus,
         val videoUrl: String? = null,
+        val localFilePath: String? = null,
         val errorMessage: String? = null,
+        val classifiedError: ClassifiedApiError? = null,
     ) : ProviderJobStatusResult
 
-    data class Error(val message: String) : ProviderJobStatusResult
+    data class Error(
+        val message: String,
+        val classifiedError: ClassifiedApiError? = null,
+    ) : ProviderJobStatusResult
 }
 
 sealed interface ProviderVideoResult {
-    data class Ready(val videoUrl: String) : ProviderVideoResult
+    data class Ready(val videoUrl: String, val localFilePath: String? = null) : ProviderVideoResult
     data class Unavailable(val message: String) : ProviderVideoResult
 }
 
@@ -79,18 +96,12 @@ interface VideoProvider {
 }
 
 /**
- * Shared HTTP adapter for server-side video generation proxies.
- *
- * Secret provider API keys MUST NEVER be embedded in the Android APK.
- * Instead, an administrator configures a secure server-side proxy endpoint
- * (which holds provider API keys on the server) via Admin Settings.
- * When no valid HTTPS backend endpoint is configured, all generation requests
- * transparently report: "Model not configured. Please configure the API."
+ * Shared HTTP adapter for server-side video generation proxies (e.g. Vertex AI Veo 3.1 GA, Kling, Runway, Luma).
  */
 abstract class ServerBackedVideoProvider : VideoProvider {
     protected val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
@@ -101,7 +112,9 @@ abstract class ServerBackedVideoProvider : VideoProvider {
 
     override suspend fun generateTextToVideo(request: TextToVideoRequest): ProviderSubmissionResult {
         val baseUrl = validateEndpoint(request.backendEndpointUrl)
-            ?: return ProviderSubmissionResult.NotConfigured()
+            ?: return ProviderSubmissionResult.NotConfigured(
+                message = "${request.modelId} requires an HTTPS server proxy URL in Admin Settings."
+            )
         return runCatching {
             val payload = JSONObject().apply {
                 put("provider", providerName)
@@ -114,16 +127,16 @@ abstract class ServerBackedVideoProvider : VideoProvider {
                 put("durationSeconds", request.duration.seconds)
             }
             val body = payload.toString().toRequestBody("application/json".toMediaType())
+            val endpoint = "$baseUrl/v1/videos/generations"
             val httpRequest = Request.Builder()
-                .url("$baseUrl/v1/videos/generations")
+                .url(endpoint)
                 .post(body)
                 .build()
             httpClient.newCall(httpRequest).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                        ?.takeIf { it.isNotBlank() } ?: "Provider HTTP ${response.code}"
-                    return@runCatching ProviderSubmissionResult.Error(msg)
+                    val classified = ApiErrorClassifier.fromHttpResponse(response.code, raw, endpoint)
+                    return@runCatching ProviderSubmissionResult.Error(classified.adminMessage, classified)
                 }
                 val json = JSONObject(raw)
                 val jobId = json.optString("jobId")
@@ -134,13 +147,16 @@ abstract class ServerBackedVideoProvider : VideoProvider {
                 }
             }
         }.getOrElse { e ->
-            ProviderSubmissionResult.Error(e.localizedMessage ?: "Failed to connect to video provider.")
+            val classified = ApiErrorClassifier.fromException(e, "$baseUrl/v1/videos/generations")
+            ProviderSubmissionResult.Error(classified.adminMessage, classified)
         }
     }
 
     override suspend fun generateImageToVideo(request: ImageToVideoRequest): ProviderSubmissionResult {
         val baseUrl = validateEndpoint(request.backendEndpointUrl)
-            ?: return ProviderSubmissionResult.NotConfigured()
+            ?: return ProviderSubmissionResult.NotConfigured(
+                message = "${request.modelId} requires an HTTPS server proxy URL in Admin Settings."
+            )
         return runCatching {
             val payload = JSONObject().apply {
                 put("provider", providerName)
@@ -152,16 +168,16 @@ abstract class ServerBackedVideoProvider : VideoProvider {
                 put("durationSeconds", request.duration.seconds)
             }
             val body = payload.toString().toRequestBody("application/json".toMediaType())
+            val endpoint = "$baseUrl/v1/videos/generations"
             val httpRequest = Request.Builder()
-                .url("$baseUrl/v1/videos/generations")
+                .url(endpoint)
                 .post(body)
                 .build()
             httpClient.newCall(httpRequest).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                        ?.takeIf { it.isNotBlank() } ?: "Provider HTTP ${response.code}"
-                    return@runCatching ProviderSubmissionResult.Error(msg)
+                    val classified = ApiErrorClassifier.fromHttpResponse(response.code, raw, endpoint)
+                    return@runCatching ProviderSubmissionResult.Error(classified.adminMessage, classified)
                 }
                 val json = JSONObject(raw)
                 val jobId = json.optString("jobId")
@@ -172,7 +188,8 @@ abstract class ServerBackedVideoProvider : VideoProvider {
                 }
             }
         }.getOrElse { e ->
-            ProviderSubmissionResult.Error(e.localizedMessage ?: "Failed to connect to video provider.")
+            val classified = ApiErrorClassifier.fromException(e, "$baseUrl/v1/videos/generations")
+            ProviderSubmissionResult.Error(classified.adminMessage, classified)
         }
     }
 
@@ -184,14 +201,16 @@ abstract class ServerBackedVideoProvider : VideoProvider {
         val baseUrl = validateEndpoint(backendEndpointUrl)
             ?: return ProviderJobStatusResult.Error("Model not configured. Please configure the API.")
         return runCatching {
+            val endpoint = "$baseUrl/v1/videos/generations/$providerJobId"
             val httpRequest = Request.Builder()
-                .url("$baseUrl/v1/videos/generations/$providerJobId")
+                .url(endpoint)
                 .get()
                 .build()
             httpClient.newCall(httpRequest).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    return@runCatching ProviderJobStatusResult.Error("Status check failed (HTTP ${response.code}).")
+                    val classified = ApiErrorClassifier.fromHttpResponse(response.code, raw, endpoint)
+                    return@runCatching ProviderJobStatusResult.Error(classified.adminMessage, classified)
                 }
                 val json = JSONObject(raw)
                 val status = when (json.optString("status").lowercase()) {
@@ -203,10 +222,11 @@ abstract class ServerBackedVideoProvider : VideoProvider {
                 }
                 val videoUrl = json.optString("videoUrl").takeIf { it.isNotBlank() }
                 val err = json.optString("error").takeIf { it.isNotBlank() }
-                ProviderJobStatusResult.Status(status, videoUrl, err)
+                ProviderJobStatusResult.Status(status = status, videoUrl = videoUrl, errorMessage = err)
             }
         }.getOrElse { e ->
-            ProviderJobStatusResult.Error(e.localizedMessage ?: "Polling error.")
+            val classified = ApiErrorClassifier.fromException(e, "$baseUrl/v1/videos/generations/$providerJobId")
+            ProviderJobStatusResult.Error(classified.adminMessage, classified)
         }
     }
 
@@ -217,8 +237,11 @@ abstract class ServerBackedVideoProvider : VideoProvider {
     ): ProviderVideoResult {
         return when (val status = getGenerationStatus(providerJobId, modelId, backendEndpointUrl)) {
             is ProviderJobStatusResult.Status -> {
-                if (status.status == JobStatus.COMPLETED && !status.videoUrl.isNullOrBlank()) {
-                    ProviderVideoResult.Ready(status.videoUrl)
+                if (status.status == JobStatus.COMPLETED && (!status.localFilePath.isNullOrBlank() || !status.videoUrl.isNullOrBlank())) {
+                    ProviderVideoResult.Ready(
+                        videoUrl = status.videoUrl ?: status.localFilePath.orEmpty(),
+                        localFilePath = status.localFilePath,
+                    )
                 } else {
                     ProviderVideoResult.Unavailable(status.errorMessage ?: "Video is not ready yet.")
                 }

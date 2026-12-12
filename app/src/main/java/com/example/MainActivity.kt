@@ -77,6 +77,8 @@ fun ToonAiStudioApp(
     val ttsVoices by viewModel.ttsVoices.collectAsStateWithLifecycle()
     val completeProject by viewModel.completeProject.collectAsStateWithLifecycle()
     val isRunningCompletePipeline by viewModel.isRunningCompletePipeline.collectAsStateWithLifecycle()
+    val apiDiagnosticReport by viewModel.apiDiagnosticReport.collectAsStateWithLifecycle()
+    val isRunningApiTest by viewModel.isRunningApiTest.collectAsStateWithLifecycle()
 
     val selectedModel = viewModel.allModels.firstOrNull { it.modelId == selectedModelId }
         ?: viewModel.allModels.first()
@@ -376,6 +378,8 @@ fun ToonAiStudioApp(
                 allJobs = allJobs,
                 providerErrors = providerErrors,
                 latestCompleteProject = completeProject,
+                apiDiagnosticReport = apiDiagnosticReport,
+                isRunningApiTest = isRunningApiTest,
                 studioError = studioError,
                 studioNotice = studioNotice,
                 onSaveModelConfig = { id, enabled, url ->
@@ -387,6 +391,7 @@ fun ToonAiStudioApp(
                 onUpdateDailyLimit = { viewModel.adminUpdateDailyLimit(it) },
                 onResetQuota = { viewModel.adminResetQuota() },
                 onClearErrors = { viewModel.adminClearErrors() },
+                onRunApiTest = { includeLive -> viewModel.adminRunApiTest(includeLive) },
                 onOpenTimelineEditor = { navController.navigate(StudioRoutes.TIMELINE_EDITOR) },
                 onBack = { navController.popBackStack() },
             )

@@ -4,15 +4,16 @@ import com.example.model.AspectRatioOption
 import com.example.model.DurationOption
 import com.example.model.GenerationType
 import com.example.model.VideoModelSpec
+import java.io.File
 
-class GoogleVeoProviderAdapter : ServerBackedVideoProvider() {
-    override val providerName: String = "Google Veo"
+class VertexVeoProxyAdapter : ServerBackedVideoProvider() {
+    override val providerName: String = "Google Vertex AI (Proxy)"
     override val models: List<VideoModelSpec> = listOf(
         VideoModelSpec(
-            modelId = "veo-2.0-generate-001",
+            modelId = "veo-3.1-generate-001",
             providerName = providerName,
-            modelName = "Veo 2 Studio",
-            description = "High-fidelity cinematic & animated video synthesis with natural physics and temporal consistency.",
+            modelName = "Veo 3.1 GA (Proxy)",
+            description = "Vertex AI production Veo 3.1 model via an administrator-hosted HTTPS backend proxy.",
             supportedModes = setOf(
                 GenerationType.TEXT_TO_VIDEO,
                 GenerationType.IMAGE_TO_VIDEO,
@@ -30,8 +31,8 @@ class GoogleVeoProviderAdapter : ServerBackedVideoProvider() {
                 DurationOption.SEC_60,
             ),
             supportsNegativePrompt = true,
-            docsNote = "Requires server-side Vertex AI / Gemini Veo API access via HTTPS backend proxy.",
-            maxSingleClipSeconds = 10,
+            docsNote = "Requires Google Cloud Vertex AI credentials on an HTTPS backend proxy.",
+            maxSingleClipSeconds = 8,
         )
     )
 }
@@ -57,7 +58,7 @@ class RunwayProviderAdapter : ServerBackedVideoProvider() {
                 DurationOption.SEC_10,
             ),
             supportsNegativePrompt = false,
-            docsNote = "Requires Runway API key on server-side backend proxy.",
+            docsNote = "Requires Runway API key on an HTTPS backend proxy.",
         )
     )
 }
@@ -88,7 +89,7 @@ class KlingProviderAdapter : ServerBackedVideoProvider() {
                 DurationOption.SEC_60,
             ),
             supportsNegativePrompt = true,
-            docsNote = "Requires Kling API credentials on server-side backend proxy.",
+            docsNote = "Requires Kling API credentials on an HTTPS backend proxy.",
             maxSingleClipSeconds = 10,
         )
     )
@@ -116,14 +117,16 @@ class LumaProviderAdapter : ServerBackedVideoProvider() {
                 DurationOption.SEC_10,
             ),
             supportsNegativePrompt = false,
-            docsNote = "Requires Luma API key on server-side backend proxy.",
+            docsNote = "Requires Luma API key on an HTTPS backend proxy.",
         )
     )
 }
 
 class VideoProviderRegistry(
+    videoStorageDir: File = File(System.getProperty("java.io.tmpdir") ?: ".", "toon_videos"),
     private val providers: List<VideoProvider> = listOf(
-        GoogleVeoProviderAdapter(),
+        GeminiOmniVideoProvider(videoStorageDir = videoStorageDir),
+        VertexVeoProxyAdapter(),
         RunwayProviderAdapter(),
         KlingProviderAdapter(),
         LumaProviderAdapter(),

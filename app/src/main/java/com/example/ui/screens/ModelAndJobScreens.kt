@@ -58,6 +58,7 @@ import com.example.data.local.GenerationJobEntity
 import com.example.model.JobStatus
 import com.example.model.ModelAvailability
 import com.example.model.VideoModelSpec
+import com.example.production.LocalMp4ClipStitcher
 import com.example.ui.components.StatusPill
 import com.example.ui.components.StudioBackground
 import com.example.ui.components.StudioGlassCard
@@ -70,6 +71,7 @@ import com.example.ui.theme.StudioPurpleBright
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioTextSecondary
 import com.example.ui.theme.StudioWarning
+import java.io.File
 
 @Composable
 fun ModelSelectionScreen(
@@ -325,12 +327,13 @@ fun VideoPreviewScreen(
                         }
                     }
                 } else {
-                    val playableSource = creation.localFilePath?.takeIf { it.isNotBlank() }
-                        ?: creation.videoUrl?.takeIf { it.isNotBlank() }
+                    val localFile = creation.localFilePath?.takeIf { File(it).exists() && File(it).length() > 0L }
+                    val playableUri = localFile?.let { Uri.fromFile(File(it)) }
+                        ?: creation.videoUrl?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
 
                     item {
                         StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
-                            if (playableSource != null) {
+                            if (playableUri != null) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -343,7 +346,7 @@ fun VideoPreviewScreen(
                                                 setMediaController(MediaController(ctx).apply {
                                                     setAnchorView(this@apply)
                                                 })
-                                                setVideoURI(Uri.parse(playableSource))
+                                                setVideoURI(playableUri)
                                                 setOnPreparedListener { mp ->
                                                     mp.isLooping = true
                                                     start()
@@ -418,23 +421,35 @@ fun VideoPreviewScreen(
                             ) {
                                 StudioSecondaryButton(
                                     text = "Download MP4",
-                                    enabled = !creation.videoUrl.isNullOrBlank(),
+                                    enabled = localFile != null || !creation.videoUrl.isNullOrBlank(),
                                     onClick = {
-                                        val url = creation.videoUrl ?: return@StudioSecondaryButton
-                                        runCatching {
-                                            val req = DownloadManager.Request(Uri.parse(url))
-                                                .setTitle("${creation.title}.mp4")
-                                                .setDescription("Downloading video from Toon AI Video Studio")
-                                                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                                                .setDestinationInExternalPublicDir(
-                                                    Environment.DIRECTORY_DOWNLOADS,
-                                                    "ToonAIStudio/${creation.id}.mp4",
-                                                )
-                                            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                                            dm.enqueue(req)
-                                            localFeedback = "Download queued in Android Downloads."
-                                        }.onFailure {
-                                            localFeedback = it.message ?: "Download failed."
+                                        if (localFile != null) {
+                                            LocalMp4ClipStitcher.exportMp4ToDownloads(
+                                                context = context,
+                                                sourceFilePath = localFile,
+                                                displayFileName = "${creation.title.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32)}.mp4",
+                                            ).onSuccess { msg ->
+                                                localFeedback = msg
+                                            }.onFailure { err ->
+                                                localFeedback = err.message ?: "Download failed."
+                                            }
+                                        } else {
+                                            val url = creation.videoUrl ?: return@StudioSecondaryButton
+                                            runCatching {
+                                                val req = DownloadManager.Request(Uri.parse(url))
+                                                    .setTitle("${creation.title}.mp4")
+                                                    .setDescription("Downloading video from Toon AI Video Studio")
+                                                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                                    .setDestinationInExternalPublicDir(
+                                                        Environment.DIRECTORY_DOWNLOADS,
+                                                        "ToonAIStudio/${creation.id}.mp4",
+                                                    )
+                                                val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                                                dm.enqueue(req)
+                                                localFeedback = "Download queued in Android Downloads."
+                                            }.onFailure {
+                                                localFeedback = it.message ?: "Download failed."
+                                            }
                                         }
                                     },
                                     icon = Icons.Filled.Download,

@@ -71,6 +71,8 @@ import com.example.ui.theme.StudioPurpleBright
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioTextSecondary
 import com.example.ui.theme.StudioWarning
+import com.example.video.ApiDiagnosticReport
+import com.example.video.GeminiApiKeyProvider
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -427,6 +429,8 @@ fun AdminDashboardScreen(
     allJobs: List<GenerationJobEntity>,
     providerErrors: List<ProviderErrorEntity>,
     latestCompleteProject: CompleteVideoProject?,
+    apiDiagnosticReport: ApiDiagnosticReport?,
+    isRunningApiTest: Boolean,
     studioError: String?,
     studioNotice: String?,
     onSaveModelConfig: (modelId: String, isEnabled: Boolean, endpointUrl: String) -> Unit,
@@ -434,6 +438,7 @@ fun AdminDashboardScreen(
     onUpdateDailyLimit: (Int) -> Unit,
     onResetQuota: () -> Unit,
     onClearErrors: () -> Unit,
+    onRunApiTest: (includeLiveVideo: Boolean) -> Unit,
     onOpenTimelineEditor: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -503,11 +508,106 @@ fun AdminDashboardScreen(
                         }
                     }
 
+                    // Admin-Only API Connection & Video Generation Test
+                    item {
+                        StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("API Connection Test", style = MaterialTheme.typography.titleLarge)
+                                StatusPill(
+                                    label = GeminiApiKeyProvider.maskedKeyLabel(),
+                                    color = if (GeminiApiKeyProvider.isConfigured()) StudioSuccess else StudioWarning,
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Verifies API key validity, Google Gemini endpoint reachability, model availability (gemini-omni-1.2-flash), billing/quota tier, job submission, status polling, and MP4 retrieval. API keys are never exposed.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = StudioTextSecondary,
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Billing requirement: gemini-omni-1.2-flash requires a paid-tier Gemini API billing account in Google AI Studio. Free-tier keys return HTTP 403/429.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioWarning,
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                StudioSecondaryButton(
+                                    text = "Test Auth & Model",
+                                    enabled = !isRunningApiTest,
+                                    onClick = { onRunApiTest(false) },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "admin_test_auth_button",
+                                )
+                                StudioPrimaryButton(
+                                    text = if (isRunningApiTest) "Testing..." else "Full Video Test",
+                                    enabled = !isRunningApiTest,
+                                    onClick = { onRunApiTest(true) },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "admin_test_full_video_button",
+                                )
+                            }
+                            if (isRunningApiTest) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                androidx.compose.material3.LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = StudioCyanBright,
+                                )
+                            }
+                            if (apiDiagnosticReport != null) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                StatusPill(
+                                    label = if (apiDiagnosticReport.overallPassed) "PASSED" else "FAILED",
+                                    color = if (apiDiagnosticReport.overallPassed) StudioSuccess else StudioError,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = apiDiagnosticReport.summary,
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                apiDiagnosticReport.checks.forEach { check ->
+                                    val codeBadge = check.httpCode?.let { "HTTP $it" } ?: "CHECK"
+                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(check.stepName, style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                                            StatusPill(
+                                                label = if (check.passed) "$codeBadge OK" else "$codeBadge FAIL",
+                                                color = if (check.passed) StudioSuccess else StudioError,
+                                            )
+                                        }
+                                        Text(
+                                            text = check.endpoint,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = StudioPurpleBright,
+                                        )
+                                        Text(
+                                            text = check.detail,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = StudioTextSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Provider Configuration
                     item {
                         Text("AI Provider Configurations", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "Configure secure HTTPS server proxy URLs. Secret provider API keys stay on your server and are never stored or shown here.",
+                            text = "Gemini Omni 1.2 Flash connects directly via GEMINI_API_KEY in AI Studio Secrets (or optional HTTPS proxy below). Third-party models use your HTTPS server proxy.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = StudioTextSecondary,
                         )

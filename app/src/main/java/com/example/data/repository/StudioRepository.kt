@@ -19,6 +19,8 @@ import com.example.model.GenerationType
 import com.example.model.JobStatus
 import com.example.model.VideoModelSpec
 import com.example.model.VideoStyle
+import com.example.video.GeminiApiKeyProvider
+import com.example.video.GeminiOmniVideoProvider
 import com.example.video.ImageToVideoRequest
 import com.example.video.ProviderJobStatusResult
 import com.example.video.ProviderSubmissionResult
@@ -45,17 +47,27 @@ class StudioRepository(
     val providerErrorsFlow: Flow<List<ProviderErrorEntity>> = dao.observeProviderErrors()
 
     suspend fun ensureSeededDefaults() {
+        // Remove retired model IDs (shut down Jun 2026)
+        dao.deleteModelConfigById("veo-2.0-generate-001")
+        val hasGeminiKey = GeminiApiKeyProvider.isConfigured()
         val defaultConfigs = registry.allModels.map { spec ->
             ModelConfigEntity(
                 modelId = spec.modelId,
                 providerName = spec.providerName,
                 modelName = spec.modelName,
                 isEnabled = true,
-                isApiConfigured = false,
+                isApiConfigured = spec.modelId == GeminiOmniVideoProvider.MODEL_ID && hasGeminiKey,
                 backendEndpointUrl = "",
             )
         }
         dao.insertDefaultModelConfigs(defaultConfigs)
+        if (hasGeminiKey) {
+            dao.getModelConfig(GeminiOmniVideoProvider.MODEL_ID)?.let { existing ->
+                if (!existing.isApiConfigured) {
+                    dao.upsertModelConfig(existing.copy(isApiConfigured = true))
+                }
+            }
+        }
     }
 
     fun observeUser(uid: String): Flow<UserEntity?> = dao.observeUserById(uid)
@@ -297,21 +309,28 @@ class StudioRepository(
         if (config != null && !config.isEnabled) {
             return Result.failure(IllegalStateException("${model.modelName} is currently disabled by an administrator."))
         }
-        if (config == null || !config.isApiConfigured || config.backendEndpointUrl.isBlank()) {
-            val msg = "Model not configured. Please configure the API."
+        val isDirectGemini = model.modelId == GeminiOmniVideoProvider.MODEL_ID && GeminiApiKeyProvider.isConfigured()
+        val hasProxy = config != null && config.isApiConfigured && config.backendEndpointUrl.startsWith("https://")
+        if (!isDirectGemini && !hasProxy) {
+            val adminMsg = if (model.modelId == GeminiOmniVideoProvider.MODEL_ID) {
+                "GEMINI_API_KEY is missing or still set to placeholder in AI Studio Secrets."
+            } else {
+                "${model.modelName} requires an HTTPS backend proxy URL in Admin Settings."
+            }
+            val userMsg = "Video generation credentials are not configured yet. Please contact the administrator."
             dao.insertProviderError(
                 ProviderErrorEntity(
                     providerName = model.providerName,
                     modelId = model.modelId,
-                    errorMessage = msg,
+                    errorMessage = adminMsg,
                 )
             )
-            return Result.failure(IllegalStateException(msg))
+            return Result.failure(IllegalStateException(userMsg))
         }
 
         val allowed = preferences.incrementDailyUsage()
         if (!allowed) {
-            return Result.failure(IllegalStateException("Free generation limit reached. Please try again later."))
+            return Result.failure(IllegalStateException("Daily generation limit reached. Please try again tomorrow."))
         }
 
         val jobId = UUID.randomUUID().toString()
@@ -332,6 +351,7 @@ class StudioRepository(
                     prompt = prompt,
                     status = result.initialStatus.name,
                     providerJobId = result.providerJobId,
+                    outputUrl = result.immediateLocalFilePath ?: result.immediateVideoUrl,
                     createdAt = now,
                     updatedAt = now,
                 )
@@ -347,6 +367,8 @@ class StudioRepository(
                     style = style.label,
                     aspectRatio = aspectRatio.code,
                     durationSeconds = duration.seconds,
+                    videoUrl = result.immediateVideoUrl,
+                    localFilePath = result.immediateLocalFilePath,
                     thumbnailUri = thumbnailUri,
                     status = result.initialStatus.name,
                     isSavedToLibrary = false,
@@ -361,20 +383,22 @@ class StudioRepository(
                     ProviderErrorEntity(
                         providerName = model.providerName,
                         modelId = model.modelId,
-                        errorMessage = result.message,
+                        errorMessage = GeminiApiKeyProvider.redactSecret(result.classifiedError.adminMessage),
                     )
                 )
-                Result.failure(IllegalStateException(result.message))
+                Result.failure(IllegalStateException(result.classifiedError.userMessage))
             }
             is ProviderSubmissionResult.Error -> {
+                val adminErr = GeminiApiKeyProvider.redactSecret(result.classifiedError?.adminMessage ?: result.message)
+                val userErr = result.classifiedError?.userMessage ?: result.message
                 dao.insertProviderError(
                     ProviderErrorEntity(
                         providerName = model.providerName,
                         modelId = model.modelId,
-                        errorMessage = result.message,
+                        errorMessage = adminErr,
                     )
                 )
-                Result.failure(IllegalStateException(result.message))
+                Result.failure(IllegalStateException(userErr))
             }
         }
     }
@@ -388,10 +412,11 @@ class StudioRepository(
 
             when (val statusResult = provider.getGenerationStatus(providerJobId, job.modelId, config?.backendEndpointUrl)) {
                 is ProviderJobStatusResult.Status -> {
+                    val userErr = statusResult.classifiedError?.userMessage ?: statusResult.errorMessage
                     val updated = job.copy(
                         status = statusResult.status.name,
-                        outputUrl = statusResult.videoUrl ?: job.outputUrl,
-                        errorMessage = statusResult.errorMessage,
+                        outputUrl = statusResult.localFilePath ?: statusResult.videoUrl ?: job.outputUrl,
+                        errorMessage = userErr,
                         updatedAt = System.currentTimeMillis(),
                     )
                     dao.upsertJob(updated)
@@ -401,6 +426,7 @@ class StudioRepository(
                                 creation.copy(
                                     status = statusResult.status.name,
                                     videoUrl = statusResult.videoUrl ?: creation.videoUrl,
+                                    localFilePath = statusResult.localFilePath ?: creation.localFilePath,
                                 )
                             )
                         }
@@ -408,16 +434,18 @@ class StudioRepository(
                     updated
                 }
                 is ProviderJobStatusResult.Error -> {
+                    val adminErr = GeminiApiKeyProvider.redactSecret(statusResult.classifiedError?.adminMessage ?: statusResult.message)
+                    val userErr = statusResult.classifiedError?.userMessage ?: statusResult.message
                     dao.insertProviderError(
                         ProviderErrorEntity(
                             providerName = job.providerName,
                             modelId = job.modelId,
-                            errorMessage = statusResult.message,
+                            errorMessage = adminErr,
                         )
                     )
                     val updated = job.copy(
                         status = JobStatus.FAILED.name,
-                        errorMessage = statusResult.message,
+                        errorMessage = userErr,
                         updatedAt = System.currentTimeMillis(),
                     )
                     dao.upsertJob(updated)
@@ -497,7 +525,8 @@ class StudioRepository(
         style: VideoStyle,
         aspectRatio: AspectRatioOption,
         duration: DurationOption,
-        videoUrl: String,
+        videoUrl: String?,
+        localFilePath: String?,
     ): String {
         val id = UUID.randomUUID().toString()
         dao.upsertCreation(
@@ -514,6 +543,7 @@ class StudioRepository(
                 aspectRatio = aspectRatio.code,
                 durationSeconds = duration.seconds,
                 videoUrl = videoUrl,
+                localFilePath = localFilePath,
                 status = JobStatus.COMPLETED.name,
                 isSavedToLibrary = true,
                 isDraft = false,

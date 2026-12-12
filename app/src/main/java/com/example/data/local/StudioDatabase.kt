@@ -144,6 +144,9 @@ interface StudioDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertDefaultModelConfigs(configs: List<ModelConfigEntity>)
 
+    @Query("DELETE FROM model_configs WHERE modelId = :modelId")
+    suspend fun deleteModelConfigById(modelId: String)
+
     // Provider Errors
     @Query("SELECT * FROM provider_errors ORDER BY timestamp DESC LIMIT 50")
     fun observeProviderErrors(): Flow<List<ProviderErrorEntity>>

@@ -58,6 +58,7 @@ import com.example.model.StoryLanguage
 import com.example.model.VideoModelSpec
 import com.example.model.VideoStyle
 import com.example.model.VoiceStylePreset
+import com.example.production.LocalMp4ClipStitcher
 import com.example.production.VideoSettingsValidator
 import com.example.tts.VoiceGender
 import com.example.ui.components.OfflineStatusBanner
@@ -68,9 +69,11 @@ import com.example.ui.components.StudioPrimaryButton
 import com.example.ui.components.StudioSecondaryButton
 import com.example.ui.components.StudioTopBar
 import com.example.ui.theme.StudioCyanBright
+import com.example.ui.theme.StudioError
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioTextSecondary
 import com.example.ui.theme.StudioWarning
+import java.io.File
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -496,8 +499,10 @@ fun CompleteVideoMakerScreen(
                         }
 
                         DirectGenerationPhase.VIDEO_READY -> {
-                            val readyUrl = completeProject.finalVideoUrl
-                            if (!readyUrl.isNullOrBlank() && completeProject.finalRenderStatus == JobStatus.COMPLETED) {
+                            val localPath = completeProject.finalLocalFilePath?.takeIf { File(it).exists() && File(it).length() > 0L }
+                            val remoteUrl = completeProject.finalVideoUrl?.takeIf { it.isNotBlank() }
+                            val playableUri = localPath?.let { Uri.fromFile(File(it)) } ?: remoteUrl?.let { Uri.parse(it) }
+                            if (playableUri != null && completeProject.finalRenderStatus == JobStatus.COMPLETED) {
                                 item {
                                     StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
                                         Row(
@@ -523,8 +528,11 @@ fun CompleteVideoMakerScreen(
                                                 factory = { ctx ->
                                                     VideoView(ctx).apply {
                                                         setMediaController(MediaController(ctx).apply { setAnchorView(this@apply) })
-                                                        setVideoURI(Uri.parse(readyUrl))
-                                                        start()
+                                                        setVideoURI(playableUri)
+                                                        setOnPreparedListener { mp ->
+                                                            mp.isLooping = true
+                                                            start()
+                                                        }
                                                     }
                                                 },
                                                 modifier = Modifier.fillMaxSize(),
@@ -534,19 +542,31 @@ fun CompleteVideoMakerScreen(
                                         StudioPrimaryButton(
                                             text = "Download Video",
                                             onClick = {
-                                                runCatching {
-                                                    val req = DownloadManager.Request(Uri.parse(readyUrl))
-                                                        .setTitle("ToonAIStudio_${completeProject.projectId}.mp4")
-                                                        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                                                        .setDestinationInExternalPublicDir(
-                                                            Environment.DIRECTORY_DOWNLOADS,
-                                                            "ToonAIStudio/${completeProject.projectId}.mp4",
-                                                        )
-                                                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                                                    dm.enqueue(req)
-                                                    downloadFeedback = "Video download started."
-                                                }.onFailure {
-                                                    downloadFeedback = "Unable to start download."
+                                                if (localPath != null) {
+                                                    LocalMp4ClipStitcher.exportMp4ToDownloads(
+                                                        context = context,
+                                                        sourceFilePath = localPath,
+                                                        displayFileName = "ToonAIStudio_${completeProject.projectId.take(8)}.mp4",
+                                                    ).onSuccess { savedMsg ->
+                                                        downloadFeedback = savedMsg
+                                                    }.onFailure { err ->
+                                                        downloadFeedback = err.message ?: "Unable to export MP4."
+                                                    }
+                                                } else if (remoteUrl != null) {
+                                                    runCatching {
+                                                        val req = DownloadManager.Request(Uri.parse(remoteUrl))
+                                                            .setTitle("ToonAIStudio_${completeProject.projectId.take(8)}.mp4")
+                                                            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                                            .setDestinationInExternalPublicDir(
+                                                                Environment.DIRECTORY_DOWNLOADS,
+                                                                "ToonAIStudio/${completeProject.projectId.take(8)}.mp4",
+                                                            )
+                                                        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                                                        dm.enqueue(req)
+                                                        downloadFeedback = "Video download started."
+                                                    }.onFailure {
+                                                        downloadFeedback = "Unable to start download."
+                                                    }
                                                 }
                                             },
                                             icon = Icons.Filled.Download,
@@ -558,13 +578,13 @@ fun CompleteVideoMakerScreen(
                             }
                         }
 
-                        DirectGenerationPhase.UNAVAILABLE -> {
+                        DirectGenerationPhase.FAILED, DirectGenerationPhase.UNAVAILABLE -> {
                             item {
                                 StudioGlassCard(modifier = Modifier.fillMaxWidth()) {
                                     Text(
-                                        text = VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
+                                        text = completeProject.userStatusMessage ?: VideoSettingsValidator.USER_UNAVAILABLE_MESSAGE,
                                         style = MaterialTheme.typography.bodyLarge,
-                                        color = StudioTextSecondary,
+                                        color = if (completeProject.directPhase == DirectGenerationPhase.FAILED) StudioError else StudioWarning,
                                         modifier = Modifier.testTag("phase_unavailable_message"),
                                     )
                                     if (isAdmin && !completeProject.adminDiagnosticMessage.isNullOrBlank()) {
@@ -572,11 +592,11 @@ fun CompleteVideoMakerScreen(
                                         Text(
                                             text = "Admin Diagnostics: ${completeProject.adminDiagnosticMessage}",
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = StudioWarning,
+                                            color = StudioTextSecondary,
                                         )
                                         Spacer(modifier = Modifier.height(8.dp))
                                         StudioSecondaryButton(
-                                            text = "Open Admin Diagnostics",
+                                            text = "Open Admin Diagnostics & API Test",
                                             onClick = onOpenAdminDashboard,
                                             icon = Icons.Filled.AdminPanelSettings,
                                             modifier = Modifier.fillMaxWidth(),
